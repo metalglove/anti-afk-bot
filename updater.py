@@ -2,8 +2,9 @@
 
 check() asks GitHub for the latest release and returns it if it's newer than this
 version. install() downloads its ZIP, unpacks it, and starts a small script that waits
-for the app to close, copies the new files over the app folder (keeping settings.json
-and matches.csv) and starts the new version. Running from source (python app.py) has
+for the app to close, copies the new files over the app folder (keeping settings.json, and an older
+version's matches.csv so the new version can import it; the match history itself is in
+the AntiAFK folder under LOCALAPPDATA, outside the app folder) and starts the new version. Running from source (python app.py) has
 no version, so it never offers updates.
 """
 import json

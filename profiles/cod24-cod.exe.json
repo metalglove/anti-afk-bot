@@ -6,6 +6,8 @@
     "PURCHASE", "BUY", "CHECKOUT", "COD POINTS", "ADD TO CART",
     "UPGRADE TO", "VAULT EDITION", "BATTLE PASS", "BUNDLE", "PAYMENT"
   ],
+  "scoreboard": {"key": "tab", "after": 30, "header": "PLAYER",
+                 "end_screens": ["winners_circle_defeat", "winners_circle_victory", "winners_circle_tie", "winners_circle"]},
   "screens": [
     {"name": "after_action_report", "if_seen": ["AFTER ACTION REPORT", "DEFEAT"], "in_match": true, "match_result": "defeat"},
     {"name": "after_action_report", "if_seen": ["AFTER ACTION REPORT", "VICTORY"], "in_match": true, "match_result": "victory"},

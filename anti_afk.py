@@ -1,26 +1,18 @@
-"""Anti-AFK input bot.
-
-Usage:
-    python anti_afk.py [--game cod.exe] [--delay N]
-                       [--show-focus]
-                       [--ingame-pixel X,Y,RRGGBB] [--no-menu-check] [--show-menu]
-                       [--read-screen]
+"""Anti-AFK input bot: the engine behind app.py (AntiAFK.exe).
 
 Hotkeys (work while the game has focus):
     F8  pause / resume (releases all held keys while paused)
-    F9  stop (releases all held keys and exits)
+    F9  stop (releases all held keys)
 
 Menu safety: input pauses whenever the game looks like it is in a menu (the
-mouse cursor is showing, or the --ingame-pixel check fails), so the bot can't
-click around the store. --show-menu prints what it detects.
+mouse cursor is showing), so the bot can't click around the store.
 
 Known screens: while a menu is open, the bot reads the text on screen and
 looks it up in rules.json, e.g. "KICKED FOR INACTIVITY" -> click "EXIT".
 Unknown menus, and any screen showing STORE, PURCHASE etc., stay paused.
---read-screen prints the text it reads, to help add rules.
+The app's Read screen button prints the text it reads, to help add rules.
 """
-import argparse
-import csv
+import collections
 import difflib
 import json
 import math
@@ -28,7 +20,6 @@ import os
 import random
 import re
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -36,7 +27,10 @@ import traceback
 import pydirectinput
 from pynput.keyboard import Controller, Key, Listener
 
-# Where rules.json and matches.csv live: next to this script, or next to AntiAFK.exe in the
+import local_db
+import stats_client
+
+# Where rules.json and afk.db live: next to this script, or next to AntiAFK.exe in the
 # downloaded app (there __file__ points inside its _internal folder).
 APP_DIR = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(__file__))
 
@@ -79,10 +73,6 @@ focus_changed_at = 0.0
 no_menu = threading.Event()  # set = the state machine says PLAYING (normal input allowed)
 no_menu.set()
 
-# Menu detection (see "Menu detection" below).
-MENU_CHECK = True        # pause while the mouse cursor is showing (--no-menu-check turns off)
-INGAME_PIXEL = None      # (x, y, (r, g, b)): pause unless this screen pixel has this color
-PIXEL_TOLERANCE = 30     # max difference per color channel for the pixel to count as matching
 MENU_RESUME_AFTER = 1.5  # seconds the menu must be gone before input resumes
 
 kb = Controller()
@@ -146,8 +136,8 @@ def game_is_focused(game, window=None):
     """True if the focused window belongs to `game`.
 
     Matches the exe name. Only when Windows won't give the exe (some protected
-    games) does it fall back to the window title, because a terminal's title can
-    contain the command line, including the --game value.
+    games) does it fall back to the window title, because another window's title
+    can mention the game's executable.
     """
     exe, title = foreground_window() if window is None else window
     game = game.lower()
@@ -262,20 +252,6 @@ def game_area():
     return left, top, right, bottom
 
 
-_gdi32_cache = None
-
-
-def _gdi32():
-    global _gdi32_cache
-    if _gdi32_cache is None:
-        from ctypes import WinDLL, c_int, wintypes
-        g = WinDLL('gdi32')
-        g.GetPixel.argtypes = [wintypes.HDC, c_int, c_int]
-        g.GetPixel.restype = wintypes.DWORD
-        _gdi32_cache = g
-    return _gdi32_cache
-
-
 try:
     from ctypes import Structure, wintypes as _wt
 
@@ -347,8 +323,8 @@ def clamp_to_game(dx, dy):
 # In first-person games the mouse cursor is hidden while you play and shown in
 # menus, the lobby and the store. So "cursor showing" is a good sign we must not
 # click or press anything. Games that draw their own menu cursor (and keep the
-# Windows one hidden) won't be caught by this; for those, --ingame-pixel checks a
-# spot of the HUD that is only there while playing.
+# Windows one hidden) aren't caught by this; their rules can use OCR instead
+# ("ocr_menus" in the profile).
 def cursor_showing():
     """True if Windows is showing the mouse cursor."""
     from ctypes import byref, sizeof
@@ -359,37 +335,10 @@ def cursor_showing():
     return bool(info.flags & 1) and bool(info.hCursor)  # 1 = CURSOR_SHOWING
 
 
-def screen_pixel(x, y):
-    """(r, g, b) of a screen pixel, or None if Windows can't read it."""
-    u = _user32()
-    hdc = u.GetDC(None)
-    if not hdc:
-        return None
-    try:
-        color = _gdi32().GetPixel(hdc, x, y)
-    finally:
-        u.ReleaseDC(None, hdc)
-    if color == 0xFFFFFFFF:  # CLR_INVALID (off screen, or exclusive fullscreen)
-        return None
-    return color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF
-
-
-def pixel_matches():
-    """True if the --ingame-pixel spot has the expected color (True if not set)."""
-    if INGAME_PIXEL is None or INGAME_PIXEL[2] is None:
-        return True
-    x, y, expected = INGAME_PIXEL
-    actual = screen_pixel(x, y)
-    return actual is not None and all(abs(a - e) <= PIXEL_TOLERANCE
-                                      for a, e in zip(actual, expected))
-
-
 def menu_reason():
     """Why the game looks like it's in a menu, or '' if it looks like gameplay."""
-    if MENU_CHECK and cursor_showing():
+    if cursor_showing():
         return "mouse cursor is showing"
-    if not pixel_matches():
-        return "--ingame-pixel doesn't match"
     return ''
 
 
@@ -525,8 +474,8 @@ _ocr_engine = None
 _ocr_lock = threading.Lock()
 
 
-def ocr(image):
-    """Text on an image: [(text, (x, y) center, confidence, height in pixels)]."""
+def ocr_boxes(image):
+    """Text on an image: [(text, (left, top, right, bottom) in pixels, confidence)]."""
     global _ocr_engine
     import numpy
     with _ocr_lock:
@@ -539,11 +488,15 @@ def ocr(image):
     for box, text, confidence in result or []:
         if float(confidence) < OCR_MIN_CONFIDENCE:
             continue
-        x = sum(p[0] for p in box) / 4
-        y = sum(p[1] for p in box) / 4
-        height = max(p[1] for p in box) - min(p[1] for p in box)
-        items.append((text.strip(), (x, y), float(confidence), float(height)))
+        xs, ys = [float(p[0]) for p in box], [float(p[1]) for p in box]
+        items.append((text.strip(), (min(xs), min(ys), max(xs), max(ys)), float(confidence)))
     return items
+
+
+def ocr(image):
+    """Text on an image: [(text, (x, y) center, confidence, height in pixels)]."""
+    return [(text, ((x0 + x1) / 2, (y0 + y1) / 2), confidence, y1 - y0)
+            for text, (x0, y0, x1, y1), confidence in ocr_boxes(image)]
 
 
 def read_screen():
@@ -807,7 +760,7 @@ def click_screen(screen, seen_at):
 #
 #   STARTING      countdown before the bot begins
 #   PAUSED        you pressed F8
-#   NOT FOCUSED   the game isn't the window in front (only with --game)
+#   NOT FOCUSED   the game isn't the window in front
 #   PLAYING       in a match: all actions run
 #   RESUMING      a menu just closed; waits MENU_RESUME_AFTER before PLAYING
 #   SCREEN name   a screen from rules.json (e.g. class_select): clicks its button or presses its key
@@ -821,17 +774,19 @@ stats = {'started': None, 'clicks': 0, 'matches': 0, 'kicks': 0, 'playing': 0.0,
          'match_time': 0.0, 'last_match': None}
 
 # Match timing: a match starts at the first PLAYING after the previous one ended
-# and ends at VICTORY / DEFEAT, a kick, or the main menu. Finished matches are
-# appended to matches.csv (not in test runs), so the total time adds up across runs.
-HISTORY_FILE = os.path.join(APP_DIR, 'matches.csv')
-HISTORY_FIELDS = ('date', 'duration_s', 'result', 'game')
-history_lock = threading.Lock()
+# and ends at VICTORY / DEFEAT, a kick, or the main menu. Finished matches are saved
+# in afk.db (local_db.py; not in test runs), so the total time adds up across runs.
+# Older versions wrote matches.csv; migrate_history() moves it into afk.db once.
 MATCH_END_SCREENS = {'victory': 'victory', 'defeat': 'defeat', 'kicked': 'kicked',
                      'report_victory': 'victory', 'report_defeat': 'defeat', 'report': 'over',
                      'main_menu': 'left', 'main_menu_hardcore': 'left',
                      'searching': 'left'}
 match = {'start': None,    # wall-clock start of the current match
-         'over_at': None}  # monotonic time the last match ended (VICTORY / DEFEAT)
+         'over_at': None,  # monotonic time the last match ended (VICTORY / DEFEAT)
+         'players': None,  # who else is in the current match (read from the scoreboard)
+         'scoreboard': None,  # None: not read yet, 'reading', 'done'
+         'scoreboard_at': 0.0,  # wall-clock time to read it at
+         'tries': 0}
 # After VICTORY / DEFEAT the game shows a few screens without a cursor (best play,
 # scoreboard). Those aren't a new match: input stays paused until a pre-match screen
 # shows up (or POST_MATCH_TIMEOUT passes, in case those screens were missed).
@@ -841,49 +796,29 @@ POST_MATCH_TIMEOUT = 300.0
 
 
 def migrate_history():
-    """Assign legacy rows to MW4 and atomically add the game column."""
-    with history_lock:
-        _migrate_history()
-
-
-def _migrate_history():
-    try:
-        with open(HISTORY_FILE, newline='', encoding='utf-8') as f:
-            reader = csv.reader(f)
-            if next(reader, None) != list(HISTORY_FIELDS[:-1]):
-                return
-            rows = list(reader)
-    except FileNotFoundError:
-        return
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(HISTORY_FILE) or '.',
-                                         newline='', encoding='utf-8', delete=False) as f:
-            temp_path = f.name
-            writer = csv.writer(f)
-            writer.writerow(HISTORY_FIELDS)
-            writer.writerows([*row, DEFAULT_GAME] for row in rows if row)
-        os.replace(temp_path, HISTORY_FILE)
-        temp_path = None
-    finally:
-        if temp_path:
-            os.unlink(temp_path)
+    """Move matches.csv from older versions into afk.db (once; the CSV is removed only
+    after every row is verifiably in the database). Returns local_db's report."""
+    report = local_db.import_matches_csv()
+    if report['error']:
+        print(f"Couldn't move matches.csv into the match database yet: {report['error']}. "
+              "It's kept and tried again next start.")
+    elif report['removed']:
+        print(f"Moved {report['imported']} matches from matches.csv into the match database.")
+        if report['unreadable']:
+            print(f"   {report['unreadable']} rows couldn't be read; the file is kept as matches.csv.bak.")
+    return report
 
 
 def load_history():
-    """Read dated match results and game executables, oldest first."""
-    rows = []
+    """Recorded matches, oldest first: [{'date' (local, to the minute), 'duration', 'result', 'game'}]."""
     try:
-        with open(HISTORY_FILE, newline='', encoding='utf-8') as f:
-            for row in csv.DictReader(f):
-                try:
-                    rows.append({'date': row['date'], 'duration': float(row['duration_s']),
-                                 'result': row['result'], 'game': row.get('game') or DEFAULT_GAME})
-                except (KeyError, TypeError, ValueError):
-                    pass
-    except OSError:
-        pass
-    return rows
+        rows = local_db.matches()
+    except local_db.sqlite3.Error as e:
+        print(f"Couldn't read the match history: {e}")
+        return []
+    return [{'date': time.strftime('%Y-%m-%d %H:%M', time.localtime(r['started_at'])),
+             'duration': float(r['duration_s']), 'result': r['result'], 'game': r['game'] or DEFAULT_GAME}
+            for r in rows]
 
 
 def _track_match(name, screen):
@@ -891,23 +826,30 @@ def _track_match(name, screen):
     if screen and screen.get('pre_match'):
         match['over_at'] = None  # the next match is on its way
     if name == PLAYING and match['start'] is None:
+        flush_pending()  # the previous match never got its final read: send it as it is
         match['start'] = time.time()
+        config = scoreboard_config()
+        match.update(players=None, scoreboard=None, tries=0,
+                     scoreboard_at=match['start'] + (config['after'] if config else 0))
         print(f"   Match started at {time.strftime('%H:%M')}.")
         return
     if not screen or match['start'] is None:
         return
     result = screen.get('match_result')
     if result is not None:
-        end_match(result)
+        end_match(result, screen)
 
 
-def end_match(result):
-    """Record the current match as finished with `result`."""
+def end_match(result, screen=None):
+    """Record the current match as finished with `result`. `screen` is the screen it
+    ended on: on one of the profile's scoreboard "end_screens" the final scoreboard is read
+    before the match is queued for the leaderboard."""
     if match['start'] is None:
         return
     duration = time.time() - match['start']
     started_at = match['start']
-    match['start'] = None
+    players = match.get('players') or []
+    match.update(start=None, players=None, scoreboard=None)
     if result in ('victory', 'defeat', 'tie', 'over'):  # counted once, even if the banner and report both show
         stats['matches'] += 1
         match['over_at'] = time.monotonic()
@@ -915,18 +857,596 @@ def end_match(result):
     print(f"   Match over ({result}) after {format_duration(duration)}. "
           f"Match time this session: {format_duration(stats['match_time'])}.")
     if not DRY_RUN and active_game:
+        match_id = None
         try:
-            with history_lock:
-                _migrate_history()
-                with open(HISTORY_FILE, 'a', newline='', encoding='utf-8') as f:
-                    writer = csv.writer(f)
-                    if f.tell() == 0:
-                        writer.writerow(HISTORY_FIELDS)
-                    writer.writerow([time.strftime('%Y-%m-%d %H:%M', time.localtime(started_at)),
-                                     round(duration), result, active_game])
-        except OSError as e:
-            print(f"   Couldn't save the match to {os.path.basename(HISTORY_FILE)}: {e}")
+            match_id = local_db.add_match(active_game, started_at, duration, result, players=players)
+        except local_db.sqlite3.Error as e:
+            print(f"   Couldn't save the match: {e}")
+        record = {'id': match_id, 'game': active_game, 'started_at': started_at, 'duration': duration,
+                  'result': result, 'players': players, 'team_scores': None, 'final_read': False}
+        if final_read_wanted(screen, result):
+            flush_pending()  # an older match still waiting goes out first
+            config = scoreboard_config()
+            with pending_lock:
+                pending.update(record=record, reading=False, read_on=end_read_screens(config),
+                               end_screens=tuple(config['end_screens']),
+                               deadline=time.monotonic() + float(config['end_read_wait']))
+            if screen.get('name') in pending['read_on']:
+                start_final_read(record)  # BO6: read right here, in the Winner's Circle
+            # Otherwise (MW4) final_read_tick() starts the read once Best Play shows up.
+        else:
+            queue_match(record)
+    elif DRY_RUN and final_read_wanted(screen, result):
+        config = scoreboard_config()
+        read_on = end_read_screens(config)
+        when = 'now' if screen.get('name') in read_on else 'on ' + ' or '.join(read_on)
+        print(f"   Test: would press {str(config['key']).upper()} {when} to read the final scoreboard.")
     stats['last_match'] = (result, duration)
+
+
+# Scoreboard: who is in the match, for the leaderboard (stats_client) when the user
+# turned sharing on. A while into each match the bot shows the scoreboard, takes a few
+# screenshots and closes it again. A profile turns this on with, e.g.:
+#   "scoreboard": {"key": "tab", "after": 30, "header": "PLAYER"}
+# On the first screenshot that shows it, a full read finds the "PLAYER" column headers:
+# two headers are the two teams (side by side, or stacked), the left (or top) one is your
+# team. Each name column is then read on its own, cut out from the header's left edge
+# (so the level and speaker icon left of the names aren't in it) and enlarged, which reads
+# small text far better than the full screen. Names must be read in min_reads of the
+# screenshots, since OCR misreads. Your own name is among them; the server leaves it out
+# of player stats.
+# Games without a scoreboard after the match list the screens a match ends on in
+# "end_screens". When a match ends on one, it isn't queued yet: the bot opens the scoreboard
+# on one of the "end_read_on" screens (default: the end screens themselves) and reads the
+# final line-up, each player's numbers (the columns right of PLAYER: SCORE, KILLS,
+# OBJ. SCORE, ...) and the two team scores, then queues the match. BO6 reads in the
+# Winner's Circle it ends on; MW4 ends on the VICTORY / DEFEAT banner and reads during the
+# Best Play that follows. If no read screen shows up within "end_read_wait" seconds, or
+# another screen does (the After Action Report, the lobby), the match is queued as it is.
+SCOREBOARD_DEFAULTS = {
+    'key': 'tab',            # shows the scoreboard (held, or pressed again to close when it toggles)
+    'after': 30,             # seconds into the match before reading it (players are still joining)
+    'open_delay': 0.5,       # seconds between pressing the key and the first screenshot
+    'captures': 3,           # screenshots per read
+    'capture_gap': 0.35,     # seconds between screenshots
+    'header': 'PLAYER',      # column header above the names
+    'column_width': 0.16,    # name column width (fraction of the window) when nothing is right of the header
+    'table_height': 0.5,     # how far below the header (fraction of the window) a table can reach
+    'row_gap': 0.06,         # a bigger vertical gap than this ends a table
+    'first_team': 'ally',    # team of the left (or top) table
+    'min_reads': 2,          # screenshots a name must be read in
+    'retry_after': 20,       # seconds before trying again when the scoreboard didn't show
+    'tries': 3,
+    'end_screens': [],       # screens a match ends on where the final scoreboard is wanted
+    'end_read_on': None,     # screens to open it on (default: end_screens)
+    'end_read_wait': 30,     # seconds to wait for one of those after the match ended
+}
+# Scoreboard column labels -> stat names (OCR may put the triangle icon in front: 'AOBJ.SCORE').
+STAT_WORDS = (('SCORE', 'score'), ('KILLS', 'kills'), ('DEATHS', 'deaths'), ('ASSISTS', 'assists'),
+              ('TIME', 'time'), ('CAPTURES', 'captures'), ('DEFENDS', 'defends'))
+ROSTER_MAX_PLAYERS = 40
+ROSTER_UI_WORDS = (
+    'LOBBY', 'PARTY', 'READY', 'MAP', 'MODE', 'VOTE', 'LOADING', 'WAITING', 'PLAYERS', 'PLAYER', 'TEAM',
+    'ENEMY', 'FRIENDLY', 'SCORE', 'SCOREBOARD', 'TAC MAP', 'KILLS', 'DEATHS', 'ASSISTS', 'ELIMINATIONS',
+    'ELIM/D RATIO', 'ELIM/O RATIO', 'OBJ TIME', 'OBI TIME', 'PING', 'LEVEL', 'LVL', 'PRESTIGE', 'VIEW PROFILE',
+    'REPORT PLAYER', 'ENABLE CURSOR', 'VOICE', 'VOICE ALL LOBBY', 'MUTE', 'TIME REMAINING', 'BACK',
+    'ESC', 'TAB', 'VICTORY', 'DEFEAT', 'TIE', 'YOU',
+)
+ROSTER_CLAN_TAG = re.compile(r'^\s*[\[{(][^\]})]{0,8}[\]})]\s*')
+# OCR sometimes reads a clan tag's brackets as letters: '[CLANJSIyFoxer', 'TCLANjShapour'.
+ROSTER_MISREAD_CLAN_TAG = re.compile(r'^\s*\[[^\s\]]{1,8}?[Jj|lI1]\s*')
+ROSTER_MISREAD_OPEN_TAG = re.compile(r'^\s*[T|lI1(][A-Z0-9$#&*!@._-]{2,8}[j\]|)]\s*(?=[A-Z0-9])')
+ROSTER_LOOKALIKES = str.maketrans('il1|0', 'llllo')  # OCR mixes these up ('SlyFoxer' -> 'SIyFoxer')
+
+
+def scoreboard_config(screen_rules=None):
+    """The profile's scoreboard settings with defaults, or None if it has none."""
+    config = (rules if screen_rules is None else screen_rules).get('scoreboard')
+    return {**SCOREBOARD_DEFAULTS, **config} if config else None
+
+
+def strip_clan_tag(name):
+    """The name without a leading clan tag ('[ABC]Name' -> 'Name')."""
+    if ROSTER_CLAN_TAG.match(name):
+        return ROSTER_CLAN_TAG.sub('', name, count=1)
+    if name.lstrip().startswith('['):
+        if ']' not in name.lstrip()[:10]:
+            return ROSTER_MISREAD_CLAN_TAG.sub('', name, count=1)
+        return name
+    return ROSTER_MISREAD_OPEN_TAG.sub('', name, count=1)
+
+
+def roster_key(name):
+    """A name without clan tag, spaces, case or look-alike letters, so misread variants
+    of it group together. Must match name_key() on the server."""
+    return ''.join(strip_clan_tag(name).split()).casefold().translate(ROSTER_LOOKALIKES)
+
+
+def roster_ignore(config, screen_rules=None):
+    """Letters of every phrase that is UI text rather than a player name."""
+    screen_rules = rules if screen_rules is None else screen_rules
+    phrases = [*ROSTER_UI_WORDS, *(config.get('ignore') or []), *screen_rules.get('never_click_if_seen', [])]
+    for screen in screen_rules.get('screens', []):
+        phrases += [*screen.get('if_seen', []), screen.get('click') or '', screen.get('banner') or '']
+    return {_letters(p) for p in phrases if p}
+
+
+def looks_like_name(name, ignore):
+    key = roster_key(name)
+    if not 3 <= len(key) <= 24 or len(name) > 32 or not any(ch.isalpha() for ch in name):
+        return False
+    bare = strip_clan_tag(name)
+    if len(bare.split()) > 2:  # a sentence is UI text
+        return False
+    return _letters(name) not in ignore and _letters(bare) not in ignore
+
+
+def scoreboard_tables(items, size, config):
+    """Where the name columns are, from a full read (ocr_boxes) of a screenshot:
+    [{'box': (left, top, right, bottom), 'header_height': pixels}], your team first.
+    [] if the scoreboard isn't on screen."""
+    width, height = size
+    header = _letters(config['header'])
+    headers = sorted((box for text, box, _ in items if _letters(text) == header), key=lambda b: (b[1], b[0]))
+    if not headers:
+        return []
+    # Headers on one line left to right, otherwise top to bottom.
+    lines = []
+    for box in headers:
+        if lines and abs(box[1] - lines[-1][0][1]) <= 0.03 * height:
+            lines[-1].append(box)
+        else:
+            lines.append([box])
+    headers = [box for line in lines for box in sorted(line)][:2]
+    tables = []
+    for hx0, hy0, hx1, hy1 in headers:
+        hh = hy1 - hy0
+        center = (hy0 + hy1) / 2
+        # The column ends where the next column's header (SCORE) starts.
+        right = [box[0] for _, box, _ in items if box[0] > hx1 and abs((box[1] + box[3]) / 2 - center) < hh]
+        x1 = min(right) - 0.3 * hh if right else hx0 + config['column_width'] * width
+        below = [box[1] for box in headers if box[1] > hy1 and box[0] < x1 and box[2] > hx0]
+        y1 = min(below) - hh if below else min(height, hy1 + config['table_height'] * height)
+        # The labels right of PLAYER on its line, up to the next table, are the stat columns.
+        end = min((box[0] for box in headers if box[0] > hx1 and abs(box[1] - hy0) <= 0.03 * height),
+                  default=float(width))
+        labels = sorted(((stat_key(text), box) for text, box, _ in items
+                         if box[0] > hx1 and box[2] < end and abs((box[1] + box[3]) / 2 - center) < hh),
+                        key=lambda label: label[1][0])
+        labels = [(key, box) for key, box in labels if key]
+        centers = [(box[0] + box[2]) / 2 for _, box in labels]
+        columns, seen = [], set()
+        for i, (key, (lx0, _, lx1, _)) in enumerate(labels):
+            left = (centers[i - 1] + centers[i]) / 2 if i else max(x1, lx0 - (lx1 - lx0))
+            right_edge = (centers[i] + centers[i + 1]) / 2 if i + 1 < len(labels) else min(end, lx1 + (lx1 - lx0))
+            if key not in seen:
+                seen.add(key)
+                columns.append((key, left, right_edge))
+        tables.append({'box': (max(0.0, hx0 - 0.3 * hh), hy1 + 0.3 * hh, min(float(width), x1), y1),
+                       'header_height': hh, 'header': (hx0, hy0, hx1, hy1), 'columns': columns})
+    return tables
+
+
+def stat_key(label):
+    """The stat a scoreboard column label stands for, or None."""
+    letters = _letters(label)
+    objective = 'OBJ' in letters or 'OBI' in letters
+    if objective and 'SCORE' in letters:
+        return 'obj_score'
+    if objective and 'TIME' in letters:
+        return 'obj_time'
+    return next((key for word, key in STAT_WORDS if word in letters), None)
+
+
+def stat_value(text):
+    """A number read in a stat column, or None ('096' is a misread, not 96)."""
+    text = text.replace(',', '').replace(' ', '')
+    if re.fullmatch(r'\d{1,6}', text) and (len(text) == 1 or text[0] != '0'):
+        return int(text)
+    return None
+
+
+def ocr_region(image, box, header_height):
+    """Read one part of an image, enlarged so small text reads well: [(text, (x, y) center)]
+    in the full image's pixels."""
+    from PIL import Image
+    left, top, right, bottom = (round(v) for v in box)
+    if right <= left or bottom <= top:
+        return []
+    crop = image.crop((left, top, right, bottom))
+    scale = min(3.0, max(1.0, 40 / header_height)) if header_height > 0 else 1.0
+    if scale > 1:
+        crop = crop.resize((round(crop.width * scale), round(crop.height * scale)), Image.LANCZOS)
+    return [(text, (left + (x0 + x1) / 2 / scale, top + (y0 + y1) / 2 / scale))
+            for text, (x0, y0, x1, y1), _ in ocr_boxes(crop)]
+
+
+def column_rows(items, table, size, config, screen_rules=None):
+    """The names in one name column with their rows' y, top to bottom: [(name, y)].
+    items: [(text, (x, y))] read from the column; the table ends at the first bigger gap
+    between rows."""
+    height = size[1]
+    ignore = roster_ignore(config, screen_rules)
+    rows, last = [], table['box'][1] - 0.02 * height
+    for text, (_, y) in sorted(items, key=lambda item: item[1][1]):
+        if y - last > config['row_gap'] * height:
+            break  # the table ended (the player card and stats are further down)
+        last = y
+        name = ' '.join(text.split())
+        if looks_like_name(name, ignore):
+            rows.append((name, y))
+    return rows
+
+
+def column_names(items, table, size, config, screen_rules=None):
+    """The names in one name column, top to bottom."""
+    return [name for name, _ in column_rows(items, table, size, config, screen_rules)]
+
+
+def row_stats(image, table, rows):
+    """Each row's numbers from the table's stat columns: [{stat: value}], one per row.
+    Each column is read on its own, enlarged, like the names; a number belongs to the row
+    nearest to it, within 0.6 row spacings. Cells that aren't read stay out."""
+    stats = [{} for _ in rows]
+    if not rows or not table.get('columns'):
+        return stats
+    ys = [y for _, y in rows]
+    gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
+    spacing = gaps[len(gaps) // 2] if gaps else 2 * table['header_height']
+    top, bottom = table['box'][1], min(table['box'][3], ys[-1] + 0.6 * spacing)
+    for key, left, right in table['columns']:
+        best = {}
+        for text, (_, y) in ocr_region(image, (left, top, right, bottom), table['header_height']):
+            value = stat_value(text)
+            if value is None:
+                continue
+            row = min(range(len(ys)), key=lambda i: abs(ys[i] - y))
+            distance = abs(ys[row] - y)
+            if distance <= 0.6 * spacing and (row not in best or distance < best[row][0]):
+                best[row] = (distance, value)
+        for row, (_, value) in best.items():
+            stats[row][key] = value
+    return stats
+
+
+def team_scores(image, items, tables, size, first_team='ally'):
+    """The two team scores shown big between side-by-side tables, as (your team, the
+    other team), or None when they can't be read with confidence."""
+    if len(tables) != 2 or not all(table.get('header') for table in tables):
+        return None
+    (_, top0, _, _), (_, top1, _, _) = tables[0]['header'], tables[1]['header']
+    width, height = size
+    if abs(top0 - top1) > 0.03 * height:
+        return None  # stacked tables: no idea where the scores are
+    header_top, hh = min(top0, top1), tables[0]['header_height']
+    big = sorted(((text.strip(), box) for text, box, _ in items
+                  if re.fullmatch(r'\d+(\s+\d+)?', text.strip()) and box[3] - box[1] >= 2 * hh
+                  and header_top - 0.3 * height <= box[1] and box[3] <= header_top),
+                 key=lambda item: item[1][0])
+    values = None
+    if len(big) == 2 and all(' ' not in text for text, _ in big):
+        values = [int(text) for text, _ in big]
+    elif len(big) == 1:
+        text, (x0, y0, x1, y1) = big[0]
+        parts = text.split()
+        if len(parts) == 2:
+            values = [int(part) for part in parts]
+        elif x0 < width / 2 < x1:
+            # Read as one number ('7123'): the scores sit either side of the middle. Read each
+            # half on its own (with some margin, or the big digits aren't found) and only
+            # trust a split whose halves put together give the number read whole.
+            size_ = y1 - y0
+            for pad in (1.0, 0.5, 1.5):
+                p = pad * size_
+                halves = [[t.strip() for t, _ in ocr_region(image, box, size_) if t.strip().isdigit()]
+                          for box in ((x0 - p, y0 - 0.2 * p, width / 2, y1 + 0.2 * p),
+                                      (width / 2, y0 - 0.2 * p, x1 + p, y1 + 0.2 * p))]
+                if all(len(half) == 1 for half in halves) and halves[0][0] + halves[1][0] == text:
+                    values = [int(halves[0][0]), int(halves[1][0])]
+                    break
+    if not values:
+        return None
+    return tuple(values) if first_team == 'ally' else tuple(reversed(values))
+
+
+def scoreboard_from_image(image, config, tables=None, screen_rules=None):
+    """The players on a screenshot of the scoreboard and where its tables are:
+    ([{'name', 'team'}], tables), or (None, []) if it isn't on screen. Pass the tables
+    found on an earlier screenshot to skip the full read."""
+    size = image.size
+    if tables is None:
+        tables = scoreboard_tables(ocr_boxes(image), size, config)
+    if not tables:
+        return None, []
+    first = config['first_team']
+    teams = [first, 'enemy' if first == 'ally' else 'ally'] if len(tables) == 2 else [None]
+    players = []
+    for table, team in zip(tables, teams):
+        items = ocr_region(image, table['box'], table['header_height'])
+        players += [{'name': name, 'team': team} for name in column_names(items, table, size, config, screen_rules)]
+    return players, tables
+
+
+def final_scoreboard_from_image(image, config, tables=None, screen_rules=None):
+    """Like scoreboard_from_image, with each player's numbers and the team scores:
+    ([{'name', 'team', 'stats'}], (your team, other team) or None, tables), or
+    (None, None, []) if the scoreboard isn't on screen. With tables given, the full read
+    (and so the team scores) is skipped."""
+    size = image.size
+    scores = None
+    if tables is None:
+        items = ocr_boxes(image)
+        tables = scoreboard_tables(items, size, config)
+        if tables:
+            scores = team_scores(image, items, tables, size, config['first_team'])
+    if not tables:
+        return None, None, []
+    first = config['first_team']
+    teams = [first, 'enemy' if first == 'ally' else 'ally'] if len(tables) == 2 else [None]
+    players = []
+    for table, team in zip(tables, teams):
+        rows = column_rows(ocr_region(image, table['box'], table['header_height']), table, size, config,
+                           screen_rules)
+        players += [{'name': name, 'team': team, 'stats': stats}
+                    for (name, _), stats in zip(rows, row_stats(image, table, rows))]
+    return players, scores, tables
+
+
+def scoreboard_open(image, config):
+    """True if the scoreboard is on this screenshot."""
+    return bool(scoreboard_tables(ocr_boxes(image), image.size, config))
+
+
+class Roster:
+    """Combines the players read on several screenshots of the scoreboard."""
+
+    def __init__(self):
+        self.names = {}  # key -> {'spellings': Counter, 'seen': n, 'teams': Counter, 'stats': {stat: Counter}}
+        self.reads = 0
+
+    def add(self, players):
+        self.reads += 1
+        for player in players:
+            entry = self.names.setdefault(roster_key(player['name']), {
+                'spellings': collections.Counter(), 'seen': 0, 'teams': collections.Counter(), 'stats': {}})
+            if entry['seen'] == self.reads:
+                continue  # the same name twice on one screenshot
+            entry['spellings'][player['name']] += 1
+            entry['seen'] += 1
+            entry['teams'][player['team']] += 1
+            for key, value in (player.get('stats') or {}).items():
+                entry['stats'].setdefault(key, collections.Counter())[value] += 1
+
+    def players(self, min_reads=2, stats=False):
+        """Everyone read often enough: [{'name', 'team'}] (plus 'stats', the value read most
+        often for each number, with stats=True), most often read first."""
+        min_reads = min(min_reads, self.reads)
+        found = []
+        for e in sorted(self.names.values(), key=lambda e: -e['seen']):
+            if e['seen'] < min_reads:
+                continue
+            player = {'name': e['spellings'].most_common(1)[0][0], 'team': e['teams'].most_common(1)[0][0]}
+            if stats:
+                player['stats'] = {key: values.most_common(1)[0][0] for key, values in e['stats'].items()}
+            found.append(player)
+        return found[:ROSTER_MAX_PLAYERS]
+
+
+def merge_players(early, final):
+    """The players of both scoreboard reads of a match, by name: the final read wins for the
+    spelling, the team and the numbers."""
+    merged = {roster_key(p['name']): dict(p) for p in early or []}
+    for player in final:
+        merged[roster_key(player['name'])] = dict(player)
+    return list(merged.values())[:ROSTER_MAX_PLAYERS]
+
+
+def scoreboard_due(name, current, lasted):
+    """True when it's time to read the scoreboard of the current match. Only while sharing
+    with the leaderboard is on: the names are only used there."""
+    config = scoreboard_config()
+    return bool(config and stats_client.enabled.is_set() and name == PLAYING and current == PLAYING and lasted >= 2
+                and match['start'] is not None and match['scoreboard'] is None
+                and time.time() >= match['scoreboard_at'])
+
+
+def _window_image(hwnd):
+    left, top, width, height = window_client_rect(hwnd)
+    return grab((left, top, left + width, top + height))
+
+
+def _show_scoreboard(config, hwnd, key, keep_going, menu_ok=False):
+    """Hold the scoreboard key, take the screenshots, let go, and close the scoreboard
+    again if the game toggles it. Returns the screenshots."""
+    shots = []
+    if menu_ok:
+        inputs.press(key, menu_ok=True)
+    else:
+        inputs.press(key)
+    try:
+        if wait(config['open_delay']):
+            for i in range(config['captures']):
+                if not keep_going():
+                    break
+                image = _window_image(hwnd)
+                if image is not None:
+                    shots.append(image)
+                if i + 1 < config['captures'] and not wait(config['capture_gap']):
+                    break
+    finally:
+        inputs.release(key)
+    # Games set to toggle the scoreboard keep it open after the key is let go: check, and
+    # press the key once more to close it.
+    for _ in range(2):
+        if not (shots and wait(config['open_delay']) and keep_going(closing=True)):
+            break
+        image = _window_image(hwnd)
+        if image is None or not scoreboard_open(image, config):
+            break
+        print(f"   The scoreboard stayed open; pressing {str(config['key']).upper()} again to close it.")
+        hold([key], 0.08, menu_ok)
+    return shots
+
+
+def read_scoreboard(match_start):
+    """Show the scoreboard for a moment, screenshot it, close it again, and read who is playing."""
+    config = scoreboard_config()
+    key_name = str(config['key']).lower()
+    if DRY_RUN:
+        print(f"   Test: would press {key_name.upper()} now to read the scoreboard.")
+        match['scoreboard'] = 'done'
+        return
+    key = getattr(Key, key_name, key_name)
+    hwnd = game_hwnd
+
+    def in_game(closing=False):
+        return (is_active() and hwnd and game_hwnd == hwnd and _user32().GetForegroundWindow() == hwnd
+                and (closing or match['start'] == match_start))
+
+    shots = _show_scoreboard(config, hwnd, key, in_game)
+
+    # Find the tables on the first screenshot that shows them; the layout doesn't move
+    # between screenshots, so the others only need their name columns read.
+    roster, tables = Roster(), None
+    for image in shots:
+        players, found = scoreboard_from_image(image, config, tables)
+        if players is not None:
+            roster.add(players)
+            tables = found
+    if match['start'] != match_start:
+        return  # that match is over
+    if not roster.reads:
+        match['tries'] += 1
+        if match['tries'] >= config['tries']:
+            match['scoreboard'] = 'done'
+            print(f"   Couldn't read the scoreboard ({key_name.upper()}).")
+        else:
+            match['scoreboard'] = None
+            match['scoreboard_at'] = time.time() + config['retry_after']
+        return
+    match['players'] = roster.players(config['min_reads'])
+    match['scoreboard'] = 'done'
+    names = ', '.join(p['name'] + {'ally': ' (team)', 'enemy': ' (enemy)'}.get(p['team'], '')
+                      for p in match['players'])
+    print(f"   Scoreboard: {len(match['players'])} players: {names}")
+
+
+# A finished match waiting for its final scoreboard read before it's queued.
+pending_lock = threading.Lock()
+pending = {'record': None,      # the match record, or None
+           'reading': False,    # a read thread is busy with it
+           'read_on': (),       # screens the read happens on
+           'end_screens': (),   # screens the game can still show while waiting
+           'deadline': 0.0}     # monotonic time to stop waiting
+
+
+def end_read_screens(config):
+    """Screens the final scoreboard is opened on."""
+    return tuple(config.get('end_read_on') or config.get('end_screens') or ())
+
+
+def start_final_read(record):
+    """Start reading the final scoreboard for the waiting `record` (once)."""
+    with pending_lock:
+        if pending['record'] is not record or pending['reading']:
+            return False
+        pending['reading'] = True
+    threading.Thread(target=read_final_scoreboard, args=(record,), daemon=True).start()
+    return True
+
+
+def final_read_tick(screen):
+    """Called by the state machine with the current screen: start the final read when a
+    read screen shows up; queue the waiting match as it is when another screen shows up
+    (the After Action Report, the lobby) or it waited too long."""
+    with pending_lock:
+        record = pending['record']
+        if record is None or pending['reading']:
+            return
+        read_on, end_screens, deadline = pending['read_on'], pending['end_screens'], pending['deadline']
+    name = screen.get('name') if screen else None
+    if name in read_on:
+        start_final_read(record)
+    elif name is not None and name not in end_screens:
+        flush_pending(record)
+    elif time.monotonic() >= deadline:
+        print("   No screen to read the final scoreboard on; queuing the match as it is.")
+        flush_pending(record)
+
+
+def final_read_wanted(screen, result):
+    """True if the match ended on a screen where the final scoreboard is read (and sharing
+    with the leaderboard is on: nothing else uses it)."""
+    config = scoreboard_config()
+    return bool(config and stats_client.enabled.is_set() and screen and screen.get('name') in (config.get('end_screens') or ())
+                and result in stats_client.SHARED_RESULTS)
+
+
+def queue_match(record):
+    """Store the match's final scoreboard data and queue it for the leaderboard (if sharing is on)."""
+    if stats_client.enqueue(record['game'], record['started_at'], record['duration'], record['result'],
+                            record['players'], team_scores=record.get('team_scores'),
+                            final_read=record.get('final_read', False), match_id=record.get('id')):
+        print("   Queued for the leaderboard.")
+
+
+def flush_pending(record=None):
+    """Queue the match waiting for its final read (only if it's `record`, when given)."""
+    with pending_lock:
+        waiting = pending['record']
+        if waiting is None or (record is not None and waiting is not record):
+            return False
+        pending.update(record=None, reading=False)
+    queue_match(waiting)
+    return True
+
+
+def read_final_scoreboard(record):
+    """Open the scoreboard on an end-of-match screen (a menu-like screen, so input that's
+    normally paused there is allowed), read the final line-up, everyone's numbers and the
+    team scores into `record`, and queue it. Whatever goes wrong, the match is queued with
+    what it has."""
+    try:
+        _read_final_scoreboard(record)
+    except Exception as e:  # never lose the match over a failed read
+        print(f"   Couldn't read the final scoreboard: {e}")
+    finally:
+        flush_pending(record)
+
+
+def _read_final_scoreboard(record):
+    config = scoreboard_config()
+    if not config:
+        return
+    key_name = str(config['key']).lower()
+    key = getattr(Key, key_name, key_name)
+    hwnd = game_hwnd
+
+    def in_game(closing=False):
+        return (is_active(menu_ok=True) and hwnd and game_hwnd == hwnd
+                and _user32().GetForegroundWindow() == hwnd)
+
+    if not in_game():
+        print("   Couldn't read the final scoreboard: the game isn't in front.")
+        return
+    shots = _show_scoreboard(config, hwnd, key, in_game, menu_ok=True)
+    roster, tables, scores = Roster(), None, collections.Counter()
+    for image in shots:
+        players, found_scores, found = final_scoreboard_from_image(image, config, tables)
+        if players is not None:
+            roster.add(players)
+            tables = found
+            if found_scores:
+                scores[found_scores] += 1
+    if not roster.reads:
+        print(f"   Couldn't read the final scoreboard ({key_name.upper()}).")
+        return
+    record['players'] = merge_players(record['players'], roster.players(config['min_reads'], stats=True))
+    record['team_scores'] = scores.most_common(1)[0][0] if scores else None
+    record['final_read'] = True
+    final = f", final score {record['team_scores'][0]}-{record['team_scores'][1]}" if record['team_scores'] else ''
+    print(f"   Final scoreboard: {len(record['players'])} players{final}.")
+
 
 state_lock = threading.Lock()
 state = {'name': STOPPED, 'detail': '', 'since': time.monotonic()}
@@ -990,6 +1510,21 @@ def current_state():
         return state['name'], state['detail'], time.monotonic() - state['since']
 
 
+def presence():
+    """What the bot is doing right now, for the leaderboard server's live view of who is
+    AFKing (stats_client's heartbeat). Nothing of it is stored on the server."""
+    name = current_state()[0]
+    if name == STOPPED:
+        return {'state': 'stopped', 'game': None, 'match_started_at': None, 'session_started_at': None,
+                'matches_this_session': 0}
+    started = stats['started']
+    return {'state': 'test_run' if DRY_RUN else name.lower().replace(' ', '_'),
+            'game': active_game,
+            'match_started_at': match['start'],
+            'session_started_at': time.time() - (time.monotonic() - started) if started is not None else None,
+            'matches_this_session': int(stats['matches'])}
+
+
 def enter_state(name, detail='', screen=None):
     """Switch state, gate input, and print the change."""
     with state_lock:
@@ -1037,6 +1572,10 @@ def run_state_machine():
         read = reader.fresh() if (read_menus or watch_match) else None
         name, detail, screen = detect(read)
         current, _, lasted = current_state()
+        if scoreboard_due(name, current, lasted):
+            match['scoreboard'] = 'reading'
+            _spawn(read_scoreboard, match['start'])
+        final_read_tick(screen)
 
         if name == PLAYING and current not in (PLAYING, STARTING) and MENU_RESUME_AFTER > 0:
             # Back from a menu: give it a moment in case the menu flickers back.
@@ -1071,95 +1610,6 @@ def foreground_profile_path(game=''):
     if candidate and game_is_focused(candidate, window):
         return profile_path(candidate)
     return None
-
-
-def print_screen_text(delay=3, game=''):
-    """Read the game window once and print its text, to help write rules."""
-    print(f"Reading the screen in {delay}s; switch to the game...")
-    time.sleep(delay)
-    path = foreground_profile_path(game)
-    read = read_screen()
-    if read is None:
-        print("Couldn't capture the screen. Use borderless or windowed mode.")
-        return
-    print("Text on screen:\n  " + read['text'])
-    if not path:
-        print("=> no profile for the foreground game.")
-        return
-    print(f"Profile: {path}")
-    screen, danger = classify(read, screen_rules=load_rules(path))
-    if danger:
-        print(f"=> '{danger}' is on screen: the bot never clicks here.")
-    elif screen:
-        target = f", clicks '{screen['click']}' at {screen_click_target(read, screen)}" if screen['click']             else f", presses {screen['press'].upper()}" if screen['press'] else ''
-        print(f"=> screen '{screen['name']}'{target}")
-    else:
-        print("=> no rule matches this screen (the bot sends nothing here).")
-
-
-def show_menu(game=''):
-    """Print what menu detection sees whenever it changes (Ctrl+C to quit)."""
-    global rules
-    print("Open and close menus in the game; what the bot sees is printed below. Ctrl+C to quit.")
-    started.set()
-    last = None
-    previous_path = None
-    try:
-        while True:
-            path = foreground_profile_path(game)
-            if path != previous_path:
-                rules = load_rules(path) if path else {'screens': [], 'never_click_if_seen': []}
-                previous_path = path
-            if path:
-                focused.set()
-            else:
-                focused.clear()
-            parts = [f"cursor showing: {'yes' if cursor_showing() else 'no '}"]
-            if INGAME_PIXEL is not None:
-                x, y, _ = INGAME_PIXEL
-                rgb = screen_pixel(x, y)
-                color = '%02X%02X%02X' % rgb if rgb else 'unreadable'
-                parts.append(f"pixel {x},{y}: {color}")
-            read = read_screen() if path and menu_reason() else None
-            name, detail, _ = detect(read)
-            parts.append(f"=> {name}" + (f": {detail}" if detail else ''))
-            line = '   '.join(parts)
-            if line != last:
-                print(line)
-                last = line
-            stop_event.wait(1.0)
-    except KeyboardInterrupt:
-        pass
-
-
-def parse_pixel(text, need_color):
-    """Parse 'X,Y' or 'X,Y,RRGGBB' into (x, y, (r, g, b) or None)."""
-    parts = [p.strip() for p in text.split(',')]
-    if len(parts) not in (2, 3) or (need_color and len(parts) != 3):
-        raise argparse.ArgumentTypeError("use X,Y,RRGGBB, e.g. 120,64,FFFFFF "
-                                         "(run --show-menu --ingame-pixel X,Y to read the color)")
-    x, y = int(parts[0]), int(parts[1])
-    color = None
-    if len(parts) == 3:
-        h = parts[2].lstrip('#')
-        color = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    return x, y, color
-
-
-def show_focus():
-    """Print the focused program and window title whenever it changes (Ctrl+C to quit)."""
-    print("Click around; the focused program is printed below. Ctrl+C to quit.")
-    last = None
-    try:
-        while True:
-            current = foreground_window()
-            if current != last:
-                exe, title = current
-                print(f"exe: {exe or '(unavailable)':<30} title: {title}")
-                last = current
-            stop_event.wait(1)
-    except KeyboardInterrupt:
-        pass
 
 
 class InputState:
@@ -1340,7 +1790,7 @@ def human_time(median, spread=0.5, low=0.0, high=float('inf')):
 
 
 def mouse_move(dx, dy):
-    """Move the mouse by (dx, dy), kept inside the game window when --game is set."""
+    """Move the mouse by (dx, dy), kept inside the game window."""
     if not is_active():
         return  # don't drag the cursor across menu buttons
     dx, dy = clamp_to_game(dx, dy)
@@ -1605,7 +2055,7 @@ def on_hotkey(key):
 
 
 # --------------------------------------------------------------------------- #
-# Starting and stopping (used by the command line and by app.py)
+# Starting and stopping (used by app.py)
 # --------------------------------------------------------------------------- #
 _threads = []
 
@@ -1651,13 +2101,12 @@ def start(game='', delay=5, dry_run=False):
                  match_time=0.0, last_match=None)
     match['start'] = None
     match['over_at'] = None
+    match.update(players=None, scoreboard=None, scoreboard_at=0.0, tries=0)
     tasks = [] if dry_run else list(HUMAN_MODE)
 
     game = game.strip()
     if game and not profile_path(game):
         print(f"Warning: no rules profile for {game}. Add one or clear the game setting for automatic detection.")
-    if not (MENU_CHECK or INGAME_PIXEL):
-        print("Warning: menu check is off; the bot may click things in menus and the store.")
     if dry_run:
         print("Test mode: nothing is sent. Go through the menus and watch the state.")
 
@@ -1695,80 +2144,7 @@ def stop():
     game_hwnd = None
     inputs.release_all()
     end_match('stopped')  # count the time of a match that was still going
+    flush_pending()  # a finished match still waiting for its final scoreboard goes out as is
     if current_state()[0] != STOPPED:
         enter_state(STOPPED)
         print("Stopped; all keys released.")
-
-
-def main():
-    global LOOK_SCALE, MAX_STILL, MENU_CHECK, INGAME_PIXEL, PIXEL_TOLERANCE, READ_INTERVAL
-    parser = argparse.ArgumentParser(description="Anti-AFK input bot. Run app.py for the window version.")
-    parser.add_argument('--delay', type=int, default=5,
-                        help="seconds to wait before sending input (default 5)")
-    parser.add_argument('--game', default='',
-                        help="use this game's executable name; by default, detect a supported game from focus")
-    parser.add_argument('--look-scale', type=float, default=LOOK_SCALE,
-                        help=f"how far turns go (default {LOOK_SCALE})")
-    parser.add_argument('--max-still', type=float, default=MAX_STILL,
-                        help=f"max seconds without moving (default {MAX_STILL})")
-    parser.add_argument('--show-focus', action='store_true',
-                        help="print the focused executable and window title")
-    parser.add_argument('--no-menu-check', action='store_true',
-                        help="don't pause while the mouse cursor is showing (menus, store)")
-    parser.add_argument('--ingame-pixel', metavar='X,Y,RRGGBB',
-                        help="only send input while this screen pixel has this color "
-                             "(pick a HUD spot that is only there while playing)")
-    parser.add_argument('--pixel-tolerance', type=int, default=PIXEL_TOLERANCE,
-                        help=f"max color difference per channel for --ingame-pixel "
-                             f"(default {PIXEL_TOLERANCE})")
-    parser.add_argument('--show-menu', action='store_true',
-                        help="just print what menu detection sees (cursor, pixel, known screen)")
-    parser.add_argument('--test', action='store_true',
-                        help="run the state machine without sending any input")
-    parser.add_argument('--read-interval', type=float, default=READ_INTERVAL,
-                        help=f"seconds between screen reads while a menu stays open "
-                             f"(default {READ_INTERVAL:g}; it also reads when a menu opens "
-                             f"and after each click)")
-    parser.add_argument('--read-screen', action='store_true',
-                        help="after 3s, read the game window once and print its text and "
-                             "which rule matches, to help write the game's rules")
-    args = parser.parse_args()
-
-    LOOK_SCALE, MAX_STILL = args.look_scale, args.max_still
-    MENU_CHECK, PIXEL_TOLERANCE = not args.no_menu_check, args.pixel_tolerance
-    READ_INTERVAL = max(0.5, args.read_interval)
-    if args.ingame_pixel:
-        try:
-            x, y, color = parse_pixel(args.ingame_pixel, need_color=not args.show_menu)
-        except (argparse.ArgumentTypeError, ValueError, IndexError) as e:
-            parser.error(f"--ingame-pixel: {e}")
-        INGAME_PIXEL = (x, y, color)  # color is None only with --show-menu: just print it
-
-    if args.show_focus:
-        show_focus()
-        return
-    if args.read_screen:
-        print_screen_text(game=args.game)
-        return
-    if args.show_menu:
-        show_menu(args.game)
-        return
-
-    listener = Listener(on_press=on_hotkey)
-    listener.start()
-    try:
-        if not is_admin():
-            print("Warning: not running as administrator. If the game runs as admin, it will ignore\n"
-                  "         this input and F8/F9 won't work while it's focused.")
-        start(args.game, args.delay, dry_run=args.test)
-        while not stop_event.wait(0.5):
-            pass
-    except KeyboardInterrupt:
-        pass
-    finally:
-        listener.stop()
-        stop()
-
-
-if __name__ == '__main__':
-    main()

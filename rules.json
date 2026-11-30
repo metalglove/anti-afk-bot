@@ -3,6 +3,8 @@
     "STORE", "PURCHASE", "BUY", "CHECKOUT", "COD POINTS", "ADD TO CART",
     "UPGRADE TO", "VAULT EDITION", "BATTLE PASS", "BUNDLE", "PAYMENT"
   ],
+  "scoreboard": {"key": "tab", "after": 30, "header": "PLAYER",
+                 "end_screens": ["victory", "defeat"], "end_read_on": ["best_play"]},
   "screens": [
     {"name": "kicked", "if_seen": ["KICKED FOR INACTIVITY"], "click": "EXIT"},
     {"name": "report_victory", "if_seen": ["AFTER ACTION REPORT", "VICTORY"], "press": "ESC"},
