@@ -159,6 +159,15 @@ class Sharing(TempDb):
         local_db.save_identity(SERVER, {})
         self.assertEqual(local_db.load_identity(SERVER), {})
 
+    def test_claim_identity_keeps_the_first_one(self):
+        first = {'client_id': 'a', 'secret': 's1', 'display_name': 'Clever-Lemur-6042'}
+        second = {'client_id': 'b', 'secret': 's2', 'display_name': 'Sneaky-Bison-3177'}
+        self.assertEqual(local_db.claim_identity(SERVER, first)['client_id'], 'a')
+        self.assertEqual(local_db.claim_identity(SERVER, second)['display_name'], 'Clever-Lemur-6042')
+        self.assertEqual(local_db.load_identity(SERVER)['client_id'], 'a')
+        local_db.save_identity(SERVER, {'enabled_at': 5.0})  # an identity row without a client id yet
+        self.assertEqual(local_db.claim_identity(SERVER, second)['client_id'], 'b')
+
     def test_identity_saved_with_the_old_history_flag_still_loads(self):
         with local_db.transaction() as conn:
             conn.execute("""INSERT INTO identity (server, client_id, secret, display_name, enabled_at, history_imported)

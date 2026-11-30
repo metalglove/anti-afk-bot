@@ -315,6 +315,20 @@ def load_identity(server):
     return {key: row[key] for key in IDENTITY_KEYS if row[key] is not None}
 
 
+def claim_identity(server, identity):
+    """Store `identity` for `server` only if no identity with a client id is stored yet, and
+    return the stored one. If another copy of the app registered first, that one wins and
+    `identity` is dropped, so matches never get split over two names."""
+    with transaction() as conn:
+        row = conn.execute('SELECT client_id FROM identity WHERE server = ?', (server,)).fetchone()
+        if row is None or not row['client_id']:
+            values = [identity.get(key) for key in IDENTITY_KEYS]
+            conn.execute(f"""INSERT INTO identity (server, {', '.join(IDENTITY_KEYS)}) VALUES (?, ?, ?, ?, ?)
+                             ON CONFLICT (server) DO UPDATE SET
+                             {', '.join(f'{k} = excluded.{k}' for k in IDENTITY_KEYS)}""", (server, *values))
+    return load_identity(server)
+
+
 def save_identity(server, identity):
     """Store the identity for `server`; an empty one removes it."""
     with transaction() as conn:

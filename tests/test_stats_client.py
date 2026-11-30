@@ -187,6 +187,22 @@ class Uploader(TempFiles):
         stats_client.save_identity({'client_id': 'id', 'secret': 's', 'display_name': 'Idle-Otter-1234',
                                     'enabled_at': time.time(), 'history_imported': True, **extra})
 
+    def test_second_registration_uses_the_identity_stored_first(self):
+        # Two copies of the app register at the same time: the one stored first wins.
+        def fake(method, path, body=None, identity=None, timeout=None):
+            if path == '/v1/challenge':
+                return {'challenge': 'abc.def', 'bits': 1}
+            if path == '/v1/register':
+                stats_client.save_identity({'client_id': 'first', 'secret': 's1', 'display_name': 'Clever-Lemur-6042'})
+                return {'client_id': 'second', 'secret': 's2', 'display_name': 'Sneaky-Bison-3177'}
+            return {'results': [], 'accepted': 0}
+
+        with patch.object(stats_client, 'request', side_effect=fake), patch('builtins.print') as printed:
+            identity = stats_client.register()
+        self.assertEqual(identity['client_id'], 'first')
+        self.assertEqual(stats_client.load_identity()['display_name'], 'Clever-Lemur-6042')
+        self.assertIn('Already on the leaderboard as Clever-Lemur-6042.', [c.args[0] for c in printed.call_args_list])
+
     def test_rate_limit_keeps_the_matches_and_waits(self):
         self.identity()
         stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])

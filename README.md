@@ -75,6 +75,7 @@ Your settings and match history are kept. You can also check yourself under
 | The update says it can't write to the folder | Move the whole `AntiAFK` folder to your Desktop or Documents and start it from there. |
 | The update didn't work | Download the newest ZIP from the [release page](https://github.com/metalglove/anti-afk-bot/releases/latest) and unzip it over your old `AntiAFK` folder (choose to replace the files). |
 | A screen isn't recognized | Open the **Screens** page, press **Read screen**, switch to the game, and send the text it shows to whoever maintains the bot. |
+| "Anti-AFK is already running" | Only one Anti-AFK can run at a time. Use the window that's already open; it may be minimized or behind other windows. |
 
 ## The app
 

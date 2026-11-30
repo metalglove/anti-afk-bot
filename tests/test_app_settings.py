@@ -66,6 +66,22 @@ class SelfTest(unittest.TestCase):
                 app.check_local_data()
 
 
+@unittest.skipIf(app is None or sys.platform != 'win32', "needs Windows")
+class SingleInstance(unittest.TestCase):
+    NAME = f'Local\\AntiAFK-test-{os.getpid()}'  # not the real app's mutex
+
+    def test_a_second_copy_is_refused_until_the_first_closes(self):
+        first = app.single_instance(self.NAME)
+        self.assertTrue(first)
+        try:
+            self.assertIsNone(app.single_instance(self.NAME))
+        finally:
+            app.release_single_instance(first)
+        again = app.single_instance(self.NAME)
+        self.assertTrue(again)
+        app.release_single_instance(again)
+
+
 @unittest.skipIf(app is None, "needs the app's dependencies")
 class HistoryPages(unittest.TestCase):
     ROWS = [{'n': i} for i in range(1, 121)]  # oldest first, as load_history() returns them

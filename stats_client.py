@@ -274,10 +274,13 @@ def register():
         return None
     reply = request('POST', '/v1/register', {'challenge': challenge['challenge'], 'solution': solution,
                                              'app_version': app_version()})
-    identity = {**load_identity(), 'client_id': reply['client_id'], 'secret': reply['secret'],
-                'display_name': reply['display_name']}
-    save_identity(identity)
-    print(f"Joined the leaderboard as {identity['display_name']}.")
+    mine = {**load_identity(), 'client_id': reply['client_id'], 'secret': reply['secret'],
+            'display_name': reply['display_name']}
+    identity = local_db.claim_identity(SERVER_URL, mine)
+    if identity.get('client_id') != mine['client_id']:  # another copy registered first: use that one
+        print(f"Already on the leaderboard as {identity['display_name']}.")
+    else:
+        print(f"Joined the leaderboard as {identity['display_name']}.")
     queue_backlog()
     return identity
 
