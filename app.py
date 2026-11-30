@@ -1181,7 +1181,36 @@ def self_test():
     print(f"Self-test OK: version {updater.VERSION}, {len(rules['screens'])} screens")
 
 
+SINGLE_INSTANCE = 'Local\\AntiAFK-single-instance'
+_instance = None  # the mutex handle, held while the app runs
+
+
+def single_instance(name=SINGLE_INSTANCE):
+    """Claim the Windows named mutex that marks a running Anti-AFK. Returns its handle, or
+    None if another Anti-AFK already has it. Two copies would both send input to the game
+    and could each register their own leaderboard identity. Off Windows there's no guard."""
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    except (ImportError, AttributeError, OSError):
+        return True
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, name)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: another copy holds it
+        if handle:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return None
+    return handle or True
+
+
+def release_single_instance(handle):
+    if handle and handle is not True:
+        import ctypes
+        ctypes.WinDLL('kernel32').CloseHandle(ctypes.c_void_p(handle))
+
+
 def main():
+    global _instance
     if '--self-test' in sys.argv:  # writes self-test.log next to the app, since the exe has no console
         with open(os.path.join(HERE, 'self-test.log'), 'w') as log:
             sys.stdout = sys.stderr = log
@@ -1191,6 +1220,14 @@ def main():
                 import traceback
                 traceback.print_exc()
                 raise SystemExit(1)
+        return
+    _instance = single_instance()
+    if _instance is None:
+        notice = tk.Tk()
+        notice.withdraw()
+        messagebox.showinfo("Anti-AFK", "Anti-AFK is already running. Use the window that's open "
+                                        "(it may be minimized or behind other windows).")
+        notice.destroy()
         return
     ctk.set_appearance_mode('dark')
     ctk.set_default_color_theme('blue')
