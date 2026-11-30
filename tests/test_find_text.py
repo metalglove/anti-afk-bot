@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -97,25 +98,28 @@ class GameProfiles(unittest.TestCase):
         self.assertEqual(read['text'], '170')
         frame.crop.assert_called_once_with((0, 0, 390, 164))
 
-    def test_legacy_history_migrates_to_mw4_and_new_matches_keep_their_game(self):
+    def test_legacy_history_moves_into_the_database_and_new_matches_keep_their_game(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'matches.csv')
             with open(path, 'w', encoding='utf-8') as f:
                 f.write('date,duration_s,result\n2026-11-18 12:00,60,victory\n')
-            with (patch.object(anti_afk, 'HISTORY_FILE', path),
+            started = time.mktime((2026, 11, 18, 13, 0, 0, 0, 0, -1))
+            with (patch.object(anti_afk.local_db, 'DB_FILE', os.path.join(directory, 'afk.db')),
+                  patch.object(anti_afk.local_db, 'CSV_FILE', path),
                   patch.object(anti_afk, 'active_game', 'cod24-cod.exe'),
-                  patch.object(anti_afk, 'match', {'start': 10, 'over_at': None}),
+                  patch.object(anti_afk, 'match', {'start': started, 'over_at': None}),
                   patch.object(anti_afk, 'stats', {'matches': 0, 'match_time': 0}),
                   patch.object(anti_afk, 'DRY_RUN', False),
-                  patch.object(anti_afk.time, 'time', return_value=20)):
-                anti_afk.migrate_history()
-                anti_afk.migrate_history()
+                  patch.object(anti_afk.stats_client, 'enqueue', return_value=False),
+                  patch.object(anti_afk.time, 'time', return_value=started + 10)):
+                self.assertEqual(anti_afk.migrate_history()['imported'], 1)
+                self.assertEqual(anti_afk.migrate_history()['imported'], 0)  # the CSV is gone after the first
                 anti_afk.end_match('defeat')
                 rows = anti_afk.load_history()
-            self.assertEqual([(row['game'], row['duration'], row['result']) for row in rows],
-                             [('cod.exe', 60, 'victory'), ('cod24-cod.exe', 10, 'defeat')])
-            with open(path, encoding='utf-8') as f:
-                self.assertEqual(f.readline().strip(), 'date,duration_s,result,game')
+            self.assertEqual([(row['date'], row['game'], row['duration'], row['result']) for row in rows],
+                             [('2026-11-18 12:00', 'cod.exe', 60, 'victory'),
+                              ('2026-11-18 13:00', 'cod24-cod.exe', 10, 'defeat')])
+            self.assertFalse(os.path.exists(path))
 
     def test_black_ops_6_post_match_screens(self):
         rules = anti_afk.load_rules(anti_afk.profile_path('cod24-cod.exe'))

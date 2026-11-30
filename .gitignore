@@ -6,6 +6,8 @@ venv/
 screens/
 settings.json
 matches.csv
+afk.db
+afk.db-journal
 version.py
 build/
 dist/

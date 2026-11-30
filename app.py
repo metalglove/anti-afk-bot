@@ -1,9 +1,9 @@
-"""Anti-AFK bot: window version.
+"""Anti-AFK bot: the app.
 
-Start it with `python app.py`, or AntiAFK.exe in the downloaded app.
-Same engine as anti_afk.py; this adds a window with the live state, a state
-diagram, session stats, the known screens and settings. Settings are remembered
-in settings.json.
+Start it with `python app.py`, or AntiAFK.exe in the downloaded app. The engine is
+anti_afk.py; this is the window with the live state, a state diagram, session stats,
+the match history, the known screens and settings. Settings are remembered in
+settings.json.
 """
 import json
 import os
@@ -11,6 +11,7 @@ import queue
 import sys
 import threading
 import time
+import webbrowser
 import zipfile
 import tkinter as tk
 import tkinter.font as tkfont
@@ -22,12 +23,22 @@ if sys.stdout is None:  # AntiAFK.exe has no console: give print() somewhere to 
 import customtkinter as ctk
 
 import anti_afk as bot
+import stats_client
 import updater
 
 HERE = bot.APP_DIR
 SETTINGS_FILE = os.path.join(HERE, 'settings.json')
 DEFAULTS = {'game': '', 'delay': 5,
-            'read_interval': bot.READ_INTERVAL}
+            'read_interval': bot.READ_INTERVAL,
+            'share_stats': True,            # sharing is opt-out
+            'share_notice_shown': False}    # the one-time "what's shared" notice
+SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
+                "\u2022 the game, when each match started, how long it took and the result\n"
+                "\u2022 the player names, teams and stats on the match scoreboard (the bot opens it "
+                "with TAB for a moment)\n"
+                "\u2022 matches you played before (and while sharing was off), sent in batches too\n\n"
+                "On the leaderboard you show up under a random name, not your in-game name.\n\n"
+                "You can turn this off any time in Settings \u2192 Share with the leaderboard.")
 
 # Colors (dark theme).
 BG = '#0f1115'
@@ -71,6 +82,25 @@ class QueueWriter:
 
     def flush(self):
         pass
+
+
+def share_notice_due(settings, sharing_on):
+    """True once per install: the first time the app starts with sharing on."""
+    return bool(sharing_on) and not settings.get('share_notice_shown')
+
+
+HISTORY_PAGE_SIZE = 50
+
+
+def history_page(rows, page, size=HISTORY_PAGE_SIZE):
+    """One page of matches, newest first. Returns (rows on the page, page clamped to
+    the pages there are, number of pages, first and last position shown, 1-based)."""
+    pages = max(1, -(-len(rows) // size))
+    page = min(max(page, 0), pages - 1)
+    newest_first = rows[::-1]
+    shown = newest_first[page * size:(page + 1) * size]
+    first = page * size + 1 if shown else 0
+    return shown, page, pages, first, first + len(shown) - 1 if shown else 0
 
 
 def load_settings():
@@ -321,6 +351,12 @@ class App:
         self.read_interval = tk.StringVar(value=f"{settings['read_interval']:g}")
         for var in (self.game, self.delay, self.read_interval):
             var.trace_add('write', lambda *_: self.save_settings())  # settings save themselves
+        self.share_stats = tk.BooleanVar(value=bool(settings['share_stats']) and stats_client.available())
+        self.share_stats.trace_add('write', lambda *_: self.share_toggled())
+        self.share_notice_shown = bool(settings['share_notice_shown'])
+        stats_client.set_enabled(self.share_stats.get())
+        stats_client.set_presence(bot.presence)  # heartbeats: who is AFKing right now
+        stats_client.start()
 
         root.title("Anti-AFK")
         root.geometry('1180x780')
@@ -336,6 +372,8 @@ class App:
         self.updating = False
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
+        if share_notice_due(settings, self.share_stats.get()):
+            self.root.after(800, self.show_share_notice)
         self.poll()
 
     # -- layout ----------------------------------------------------------------
@@ -365,9 +403,10 @@ class App:
 
         pages = ctk.CTkFrame(root, fg_color='transparent')
         pages.grid(row=1, column=0, sticky='nswe', padx=12, pady=(10, 12))
-        self.tabs = Pages(nav, pages, ("Dashboard", "History", "Screens", "Settings"))
+        self.tabs = Pages(nav, pages, ("Dashboard", "History", "Skill rating", "Screens", "Settings"))
         self.build_dashboard(self.tabs.tab("Dashboard"))
         self.build_history(self.tabs.tab("History"))
+        self.build_skill(self.tabs.tab("Skill rating"))
         self.build_screens(self.tabs.tab("Screens"))
         self.build_settings(self.tabs.tab("Settings"))
 
@@ -483,10 +522,11 @@ class App:
         top.grid(row=0, column=0, sticky='we', padx=16, pady=(14, 4))
         top.grid_columnconfigure(0, weight=1)
         heading(top, "Matches").grid(row=0, column=0, sticky='w')
-        ctk.CTkButton(top, text="Open matches.csv", width=130, height=28, corner_radius=8, fg_color=NEUTRAL,
+        ctk.CTkButton(top, text="Open folder", width=130, height=28, corner_radius=8, fg_color=NEUTRAL,
                       hover_color=NEUTRAL_HOVER, command=self.open_history).grid(row=0, column=2)
+        self.history_page = 0
         self.history_filter = ctk.CTkOptionMenu(top, values=["All games"], width=170,
-                                               command=lambda _: self.refresh_history())
+                                               command=lambda _: self.show_history_page(0))
         self.history_filter.grid(row=0, column=1, padx=(0, 8))
         cols = ctk.CTkFrame(table, fg_color='transparent')
         cols.grid(row=1, column=0, sticky='we', padx=24)
@@ -495,9 +535,45 @@ class App:
             ctk.CTkLabel(cols, text=text, text_color=MUTED, anchor='w',
                          font=ctk.CTkFont(FONT, 12, 'bold')).grid(row=0, column=i, sticky='w')
         self.history_list = ctk.CTkScrollableFrame(table, fg_color='transparent')
-        self.history_list.grid(row=2, column=0, sticky='nswe', padx=8, pady=(0, 12))
+        self.history_list.grid(row=2, column=0, sticky='nswe', padx=8, pady=(0, 4))
         self.history_list.grid_columnconfigure(0, weight=1)
+        pager = ctk.CTkFrame(table, fg_color='transparent')
+        pager.grid(row=3, column=0, sticky='we', padx=16, pady=(0, 12))
+        pager.grid_columnconfigure(1, weight=1)
+        self.history_prev = ctk.CTkButton(pager, text="Newer", width=90, height=28, corner_radius=8, fg_color=NEUTRAL,
+                                          hover_color=NEUTRAL_HOVER,
+                                          command=lambda: self.show_history_page(self.history_page - 1))
+        self.history_prev.grid(row=0, column=0)
+        self.history_position = ctk.CTkLabel(pager, text="", text_color=MUTED, font=ctk.CTkFont(FONT, 12))
+        self.history_position.grid(row=0, column=1)
+        self.history_next = ctk.CTkButton(pager, text="Older", width=90, height=28, corner_radius=8, fg_color=NEUTRAL,
+                                          hover_color=NEUTRAL_HOVER,
+                                          command=lambda: self.show_history_page(self.history_page + 1))
+        self.history_next.grid(row=0, column=2)
         self.refresh_history()
+
+    def show_history_page(self, page):
+        self.history_page = page
+        self.refresh_history()
+        try:
+            self.history_list._parent_canvas.yview_moveto(0)  # start each page at the top
+        except (AttributeError, tk.TclError):
+            pass
+
+    def build_skill(self, tab):
+        """Placeholder until the skill rating import is released."""
+        tab.grid_columnconfigure(0, weight=1)
+        box = card(tab)
+        box.grid(row=0, column=0, sticky='nwe')
+        top = ctk.CTkFrame(box, fg_color='transparent')
+        top.pack(anchor='w', padx=20, pady=(16, 4))
+        heading(top, "Skill rating").pack(side='left')
+        chip(top, "Coming soon", NEUTRAL, MUTED).pack(side='left', padx=(10, 0))
+        ctk.CTkLabel(box, text="Soon you can point the app at your Activision data export. It is read on this "
+                               "computer to show your skill rating per game, and when to play normally or stand "
+                               "AFK to bring it down.",
+                     text_color=MUTED, anchor='w', justify='left', wraplength=900,
+                     font=ctk.CTkFont(FONT, 13)).pack(anchor='w', padx=20, pady=(0, 18))
 
     def refresh_history(self):
         rows = bot.load_history()
@@ -525,7 +601,12 @@ class App:
                                                  "(test runs aren't recorded).",
                          text_color=MUTED).grid(row=0, column=0, sticky='w', padx=16, pady=8)
         colors = {'victory': GOOD, 'defeat': DANGER, 'kicked': WARN}
-        for i, r in enumerate(reversed(rows[-200:])):
+        shown, self.history_page, pages, first, last = history_page(rows, self.history_page)
+        self.history_prev.configure(state='normal' if self.history_page > 0 else 'disabled')
+        self.history_next.configure(state='normal' if self.history_page < pages - 1 else 'disabled')
+        self.history_position.configure(
+            text=f"{first}–{last} of {len(rows)} (page {self.history_page + 1} of {pages})" if rows else "")
+        for i, r in enumerate(shown):
             row = ctk.CTkFrame(self.history_list, fg_color=BG if i % 2 == 0 else 'transparent', corner_radius=8)
             row.grid(row=i, column=0, sticky='we', padx=4, pady=1)
             for c, weight in enumerate((3, 2, 2, 3)):
@@ -539,12 +620,13 @@ class App:
                          text_color=TEXT, anchor='w').grid(row=0, column=3, sticky='w', padx=12)
 
     def open_history(self):
+        """Open the folder with afk.db, where the match history is kept."""
+        folder = os.path.dirname(bot.local_db.DB_FILE)
         try:
-            os.startfile(bot.HISTORY_FILE)
-        except AttributeError:
-            print(f"Match history is in {bot.HISTORY_FILE}.")
-        except OSError:
-            print("No matches recorded yet.")
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except (AttributeError, OSError):
+            print(f"Match history is in {bot.local_db.DB_FILE}.")
 
     def build_screens(self, tab):
         tab.grid_columnconfigure(0, weight=3, uniform='screens')
@@ -657,6 +739,13 @@ class App:
                 self.check_btn.pack(side='left', padx=(10, 0))
             return frame
 
+        if stats_client.available():
+            setting("Share with the leaderboard",
+                    "On by default. After each match, the result and the player names from its scoreboard "
+                    "go to the public AntiAFK leaderboard, where you show up under a random name, not your "
+                    "in-game name. Matches you played before, or while sharing was off, are sent too, in "
+                    "batches. Turn it off to stop sharing.", self.share_widget)
+
         if updater.is_app_build():
             setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts. "
                                                   "Updating keeps your settings and match history.",
@@ -664,6 +753,44 @@ class App:
         else:
             setting("Version", "Running from source, so it doesn't update itself. Download the app from "
                                "the Releases page to get automatic updates.", version_widget)
+
+    def share_widget(self, parent):
+        frame = ctk.CTkFrame(parent, fg_color='transparent')
+        top = ctk.CTkFrame(frame, fg_color='transparent')
+        top.pack(anchor='e')
+        ctk.CTkButton(top, text="Open leaderboard", width=130, height=30, fg_color=NEUTRAL,
+                      hover_color=NEUTRAL_HOVER,
+                      command=lambda: webbrowser.open(stats_client.leaderboard_url())).pack(side='left')
+        ctk.CTkSwitch(top, text="", variable=self.share_stats, progress_color=ACCENT, width=46).pack(
+            side='left', padx=(12, 0))
+        self.share_status = ctk.CTkLabel(frame, text="", text_color=MUTED, font=ctk.CTkFont(FONT, 11))
+        self.share_status.pack(anchor='e', pady=(4, 0))
+        return frame
+
+    def share_status_text(self):
+        status = stats_client.status
+        if not self.share_stats.get():
+            return "Off"
+        parts = []
+        if status['display_name']:
+            parts.append(f"You're {status['display_name']}")
+        if status['queued']:
+            parts.append(f"{status['queued']} match{'es' if status['queued'] != 1 else ''} waiting to send")
+        if status['state'] in ('registering', 'error') and status['message']:
+            parts.append(status['message'])
+        return ' · '.join(parts) or "Starting…"
+
+    def share_toggled(self):
+        on = self.share_stats.get()
+        stats_client.set_enabled(on)  # off stops queuing and uploading right away
+        self.save_settings()
+        print("Sharing with the leaderboard is on." if on else "Sharing with the leaderboard is off.")
+
+    def show_share_notice(self):
+        """Tell the user once what is shared, since sharing is on by default."""
+        self.share_notice_shown = True
+        self.save_settings()
+        messagebox.showinfo("Share with the leaderboard", SHARE_NOTICE)
 
     # -- actions -----------------------------------------------------------------
     @staticmethod
@@ -677,7 +804,9 @@ class App:
         game = self.game.get().strip()
         data = {'game': game, 'game_mode': 'manual' if game else 'automatic',
                 'delay': max(0, self.number(self.delay, 5, int)),
-                'read_interval': max(0.5, self.number(self.read_interval, 3.0))}
+                'read_interval': max(0.5, self.number(self.read_interval, 3.0)),
+                'share_stats': bool(self.share_stats.get()),
+                'share_notice_shown': bool(getattr(self, 'share_notice_shown', False))}
         try:
             with open(SETTINGS_FILE, 'w') as f:
                 json.dump(data, f, indent=2)
@@ -893,6 +1022,7 @@ class App:
     def on_close(self):
         self.save_settings()
         bot.stop()
+        stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
         self.hotkeys.stop()
         self.root.destroy()
 
@@ -999,7 +1129,31 @@ class App:
         self.pause_btn.configure(state='normal' if running and bot.started.is_set() else 'disabled',
                                  text="▶  Resume" if paused else "❚❚  Pause")
         self.read_btn.configure(state='disabled' if running or self.busy_reading else 'normal')
+        if hasattr(self, 'share_status'):
+            text = self.share_status_text()
+            if self.share_status.cget('text') != text:
+                self.share_status.configure(text=text)
         self.root.after(200, self.poll)
+
+
+def check_local_data():
+    """Part of the self-test: the leaderboard and skill modules load, a SQLite database works
+    (in a temporary folder, never the user's data) and the leaderboard server is set. No network."""
+    import tempfile
+    import local_db
+    import skill_import  # noqa: F401  (bundled for the skill rating page, not shown yet)
+    if not stats_client.available():
+        raise SystemExit("No leaderboard server is configured (stats_client.DEFAULT_SERVER_URL).")
+    previous = local_db.DB_FILE
+    with tempfile.TemporaryDirectory() as folder:
+        local_db.DB_FILE = os.path.join(folder, 'afk.db')
+        try:
+            match_id = local_db.add_match('cod.exe', 1700000000.0, 600, 'victory')
+            row = local_db.get_match(match_id)
+            if not row or (row['game'], row['duration_s'], row['result']) != ('cod.exe', 600, 'victory'):
+                raise SystemExit(f"The local database didn't return the match it stored: {row}")
+        finally:
+            local_db.DB_FILE = previous
 
 
 def self_test():
@@ -1019,6 +1173,7 @@ def self_test():
     bo6_profile = bot.profile_path('cod24-cod.exe')
     if not bo6_profile or not bot.load_rules(bo6_profile)['screens']:
         raise SystemExit("Black Ops 6 rules profile is missing or empty.")
+    check_local_data()
     root = ctk.CTk()  # the window toolkit and its theme files load
     icon = os.path.join(getattr(sys, '_MEIPASS', HERE), 'assets', 'icon.ico')
     root.iconbitmap(icon)

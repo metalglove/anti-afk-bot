@@ -1,0 +1,94 @@
+"""Tests for the app's settings and release self-test logic (no windows are created).
+Run with: python -m unittest discover tests"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    import app  # noqa: E402
+except ImportError:  # not on Windows: the window toolkit and input libraries aren't installed
+    app = None
+
+import local_db  # noqa: E402
+import stats_client  # noqa: E402
+
+
+@unittest.skipIf(app is None, "needs the app's dependencies")
+class Sharing(unittest.TestCase):
+    def settings_from(self, content):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'settings.json')
+            if content is not None:
+                with open(path, 'w') as f:
+                    json.dump(content, f)
+            with patch.object(app, 'SETTINGS_FILE', path):
+                return app.load_settings()
+
+    def test_sharing_is_on_by_default(self):
+        self.assertTrue(app.DEFAULTS['share_stats'])
+        self.assertTrue(self.settings_from(None)['share_stats'])
+        # Settings saved by an older version have no sharing key: they get the new default too.
+        self.assertTrue(self.settings_from({'game': '', 'delay': 5, 'read_interval': 3.0})['share_stats'])
+        self.assertFalse(self.settings_from({'share_stats': False})['share_stats'])
+
+    def test_notice_shows_once_while_sharing_is_on(self):
+        self.assertTrue(app.share_notice_due(self.settings_from(None), sharing_on=True))
+        self.assertFalse(app.share_notice_due(self.settings_from({'share_notice_shown': True}), sharing_on=True))
+        self.assertFalse(app.share_notice_due(self.settings_from(None), sharing_on=False))
+
+    def test_notice_says_what_is_shared_and_how_to_turn_it_off(self):
+        for words in ('random name', 'scoreboard', 'Settings', 'turn this off'):
+            self.assertIn(words, app.SHARE_NOTICE)
+
+    def test_delete_my_data_is_gone(self):
+        self.assertFalse(hasattr(stats_client, 'forget'))
+        self.assertFalse(hasattr(app.App, 'forget_stats'))
+        self.assertFalse(hasattr(local_db, 'reset_sharing'))
+
+
+@unittest.skipIf(app is None, "needs the app's dependencies")
+class SelfTest(unittest.TestCase):
+    def test_local_data_check_uses_a_temporary_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = os.path.join(folder, 'real', 'afk.db')
+            with patch.object(local_db, 'DB_FILE', real):
+                app.check_local_data()
+                self.assertEqual(local_db.DB_FILE, real)  # put back afterwards
+            self.assertFalse(os.path.exists(real))       # the user's database was never opened
+
+    def test_local_data_check_needs_a_server(self):
+        with patch.object(stats_client, 'SERVER_URL', ''):
+            with self.assertRaises(SystemExit):
+                app.check_local_data()
+
+
+@unittest.skipIf(app is None, "needs the app's dependencies")
+class HistoryPages(unittest.TestCase):
+    ROWS = [{'n': i} for i in range(1, 121)]  # oldest first, as load_history() returns them
+
+    def test_first_page_is_the_newest_fifty(self):
+        shown, page, pages, first, last = app.history_page(self.ROWS, 0)
+        self.assertEqual((page, pages, first, last), (0, 3, 1, 50))
+        self.assertEqual([r['n'] for r in shown[:2]], [120, 119])
+        self.assertEqual(shown[-1]['n'], 71)
+
+    def test_last_page_is_partial(self):
+        shown, page, pages, first, last = app.history_page(self.ROWS, 2)
+        self.assertEqual((page, first, last, len(shown)), (2, 101, 120, 20))
+        self.assertEqual(shown[-1]['n'], 1)
+
+    def test_page_is_clamped(self):
+        self.assertEqual(app.history_page(self.ROWS, 9)[1], 2)
+        self.assertEqual(app.history_page(self.ROWS, -3)[1], 0)
+        self.assertEqual(app.history_page(self.ROWS[:50], 1)[1:], (0, 1, 1, 50))
+
+    def test_no_matches(self):
+        self.assertEqual(app.history_page([], 0), ([], 0, 1, 0, 0))
+
+
+if __name__ == '__main__':
+    unittest.main()
