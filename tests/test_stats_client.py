@@ -24,6 +24,11 @@ except ImportError:  # not on Windows: the input libraries aren't installed; the
     sys.modules.setdefault('pynput.keyboard', keyboard)
     import anti_afk  # noqa: E402
 
+try:
+    import app  # noqa: E402
+except ImportError:  # not on Windows: the window toolkit isn't installed
+    app = None
+
 
 SERVER = 'https://afk.test'
 
@@ -39,9 +44,34 @@ def use_temp_db(test):
     return directory.name
 
 
+class FakeClock:
+    """Stands in for stats_client._clock: time only moves when a test says so."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds or 0
+
+
+def use_fake_clock(test):
+    """Start a test with no waits held from another test, on a clock it controls."""
+    clock = FakeClock()
+    patcher = patch.object(stats_client, '_clock', clock)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    stats_client.reset_holds()
+    test.addCleanup(stats_client.reset_holds)
+    return clock
+
+
 class TempFiles(unittest.TestCase):
     def setUp(self):
         self.dir_name = use_temp_db(self)
+        self.clock = use_fake_clock(self)
         server = patch.object(stats_client, 'SERVER_URL', SERVER)
         server.start()
         self.addCleanup(server.stop)
@@ -171,8 +201,8 @@ class Backlog(TempFiles):
                 stats_client.step()
         self.assertNotIn('/v1/history-import', calls)
         self.assertEqual(calls, ['/v1/challenge', '/v1/register', '/v1/lobbies/batch'])
-        self.assertEqual([item['id'] for item in sent][:2], [self.csv, self.off])  # oldest first, same batch
-        self.assertEqual((sent[0]['from_csv'], sent[0]['players']), (True, []))
+        self.assertEqual([item['id'] for item in sent][1:], [self.off, self.csv])  # newest first, same batch
+        self.assertEqual((sent[2]['from_csv'], sent[2]['players']), (True, []))
         self.assertEqual(stats_client.queued(), 0)
         self.assertEqual(len(local_db.shared_matches(SERVER)), 3)
 
@@ -211,6 +241,93 @@ class Uploader(TempFiles):
             self.assertEqual(stats_client.step(), 250)
         self.assertEqual(stats_client.queued(), 1)
 
+    def test_a_new_match_doesnt_skip_the_wait_the_server_asked_for(self):
+        self.identity()
+        stats_client.enqueue('cod.exe', time.time() - 1400, 600, 'victory', [])
+        with patch.object(stats_client, 'request', side_effect=stats_client.ServerError(429, retry_after=250)) as req:
+            self.assertEqual(stats_client.step(), 250)
+            self.clock.advance(100)
+            self.assertTrue(stats_client.enqueue('cod.exe', time.time() - 700, 600, 'defeat', []))
+            self.assertTrue(stats_client._wake.is_set())  # the new match wakes the uploader...
+            self.assertEqual(stats_client.step(), 150)    # ...which still waits out the rest
+        self.assertEqual(req.call_count, 1)
+        with patch.object(stats_client, 'request', side_effect=lambda m, p, body, i: batch_reply(body)) as req:
+            self.clock.advance(150)
+            stats_client.step()
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual(stats_client.queued(), 0)
+
+    def test_a_daily_limit_holds_the_matches_until_the_server_takes_more(self):
+        self.identity()
+        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        later = lambda m, p, body, i: {'results': [{'id': item['id'], 'status': 'later', 'retry_after': 7200}
+                                                   for item in body['lobbies']], 'accepted': 0}
+        with patch.object(stats_client, 'request', side_effect=later) as req:
+            self.assertEqual(stats_client.step(), 7200)
+            stats_client.enqueue('cod.exe', time.time() - 1400, 600, 'defeat', [])
+            self.clock.advance(60)
+            self.assertEqual(stats_client.step(), 7140)
+        self.assertEqual(req.call_count, 1)
+
+    def test_waking_sends_right_away_when_nothing_is_held(self):
+        self.identity()
+        with patch.object(stats_client, 'request', side_effect=lambda m, p, body, i: batch_reply(body)) as req:
+            self.assertEqual(stats_client.step(), stats_client.IDLE)  # nothing to send: sleep until woken
+            stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+            stats_client.step()
+            self.assertEqual(req.call_count, 1)
+            self.clock.advance(stats_client.BATCH_GAP)  # a minute later the next match goes at once
+            stats_client.enqueue('cod.exe', time.time() - 100, 600, 'defeat', [])
+            stats_client.step()
+        self.assertEqual(req.call_count, 2)
+        self.assertEqual(stats_client.queued(), 0)
+
+    def test_the_run_loop_doesnt_miss_a_wake_during_a_step(self):
+        self.identity()
+        waits = []
+
+        def step():
+            stats_client._wake.set()  # a match is queued while this step sends
+            return stats_client.IDLE
+
+        def wait(seconds):
+            waits.append(stats_client._wake.is_set())
+            return len(waits) < 2
+
+        with patch.object(stats_client, 'step', side_effect=step), patch.object(stats_client, '_wait', side_effect=wait):
+            stats_client.run()
+        self.assertEqual(waits, [True, True])  # the wait ends at once and the next step runs
+
+    def test_an_unexpected_error_doesnt_stop_the_uploader(self):
+        self.identity()
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            return len(waits) < 2
+
+        with (patch.object(stats_client, 'step', side_effect=[AttributeError("'list' object has no attribute 'get'"),
+                                                              stats_client.IDLE]),
+              patch.object(stats_client, '_wait', side_effect=wait), patch('builtins.print') as printed):
+            stats_client.run()
+        self.assertEqual(waits, [stats_client.RETRY_MIN, stats_client.IDLE])  # backed off, then carried on
+        self.assertIn('AttributeError', printed.call_args.args[0])
+
+    def test_a_reply_of_the_wrong_shape_keeps_the_matches(self):
+        self.identity()
+        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            return False
+
+        with patch.object(stats_client, 'request', return_value=[]), patch.object(stats_client, '_wait', side_effect=wait):
+            stats_client.run()
+        self.assertEqual(waits, [stats_client.RETRY_MIN])
+        self.assertEqual(stats_client.status['message'], "Leaderboard error: The leaderboard sent an unexpected reply.")
+        self.assertEqual(stats_client.queued(), 1)
+
     def test_server_down_keeps_the_matches_and_says_it_cant_be_reached(self):
         self.identity()
         stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
@@ -235,9 +352,10 @@ class Uploader(TempFiles):
                                 match_time_s=3000, kicks=1)
         return sid
 
-    def test_sessions_go_out_after_the_matches(self):
+    def test_sessions_go_out_while_matches_are_still_queued(self):
         self.identity()
-        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        for i in range(150):
+            local_db.queue_match(local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory'), SERVER)
         a, b, c = (self.finished_session(time.time() - k * 7200) for k in (5, 4, 3))
         self.assertEqual(stats_client.queue_sessions(), 3)
         sent = []
@@ -245,16 +363,19 @@ class Uploader(TempFiles):
         def fake(method, path, body=None, identity=None, timeout=None):
             sent.append(path)
             if path == '/v1/lobbies/batch':
-                return {'results': [{'id': body['lobbies'][0]['id'], 'status': 'accepted'}], 'accepted': 1}
+                return batch_reply(body)
             self.assertEqual(set(body['sessions'][0]), {'id', 'game', 'started_at', 'ended_at', 'matches',
                                                         'match_time_s', 'kicks', 'app_version'})
             return {'results': [{'id': a, 'status': 'accepted'}, {'id': b, 'status': 'rejected'},
                                 {'id': c, 'status': 'later', 'retry_after': 500}], 'accepted': 1}
 
         with patch.object(stats_client, 'request', side_effect=fake):
-            self.assertEqual(stats_client.step(), 0)  # matches first; none left, so straight on
-            self.assertEqual(stats_client.step(), 500)  # then sessions; one waits for the daily limit
-        self.assertEqual(sent, ['/v1/lobbies/batch', '/v1/sessions'])
+            self.assertEqual(stats_client.step(), stats_client.BATCH_GAP)  # the next batch of matches is due first
+            self.assertEqual(sent, ['/v1/lobbies/batch', '/v1/sessions'])  # sessions didn't wait for the matches
+            self.assertEqual(stats_client.queued(), 50)
+            self.clock.advance(stats_client.BATCH_GAP)
+            self.assertEqual(stats_client.step(), 440)  # the session the server holds back waits its turn
+        self.assertEqual(sent, ['/v1/lobbies/batch', '/v1/sessions', '/v1/lobbies/batch'])
         states = {s['id']: s['share_state'] for s in local_db.sessions()}
         self.assertEqual(states, {a: 'sent', b: 'skipped', c: 'queued'})
 
@@ -320,17 +441,74 @@ class Uploader(TempFiles):
             local_db.queue_match(local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory'), SERVER)
         sizes = []
 
+        starts = []
+
         def fake(method, path, body=None, identity=None, timeout=None):
             sizes.append(len(body['lobbies']))
-            starts = [item['started_at'] for item in body['lobbies']]
-            self.assertEqual(starts, sorted(starts))  # oldest first
+            starts.extend(item['started_at'] for item in body['lobbies'])
             return batch_reply(body)
 
+        waits = []
         with patch.object(stats_client, 'request', side_effect=fake):
-            waits = [stats_client.step() for _ in range(3)]
+            for _ in range(3):
+                waits.append(stats_client.step())
+                self.assertEqual(stats_client.step(), waits[-1])
+                self.clock.advance(waits[-1])  # a second step before the minute is up sends nothing
         self.assertEqual(sizes, [100, 100, 50])
-        self.assertEqual(waits, [stats_client.BATCH_GAP, stats_client.BATCH_GAP, 0])
+        self.assertEqual(starts, sorted(starts, reverse=True))  # newest first
+        self.assertEqual(waits, [stats_client.BATCH_GAP, stats_client.BATCH_GAP, stats_client.IDLE])
         self.assertEqual(stats_client.queued(), 0)
+
+    def test_a_live_match_goes_before_the_backlog(self):
+        self.identity()
+        for i in range(150):
+            local_db.queue_match(local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory'), SERVER)
+        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        live = local_db.queued_matches(SERVER, newest_first=True)[0]['id']
+        batches = []
+        with patch.object(stats_client, 'request', side_effect=lambda m, p, body, i: batches.append(body) or batch_reply(body)):
+            stats_client.step()
+        self.assertEqual(batches[0]['lobbies'][0]['id'], live)
+        self.assertEqual(local_db.get_match(live)['share_state'], 'sent')
+
+    def test_a_refused_batch_is_split_down_to_the_bad_match(self):
+        self.identity()
+        ids = [local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory') for i in range(10)]
+        for match_id in ids:
+            local_db.queue_match(match_id, SERVER)
+        bad, sizes = ids[6], []
+
+        def fake(method, path, body=None, identity=None, timeout=None):
+            sizes.append(len(body['lobbies']))
+            if any(item['id'] == bad for item in body['lobbies']):
+                raise stats_client.ServerError(422, 'invalid', 'lobbies.3: bad value')
+            return batch_reply(body)
+
+        with patch.object(stats_client, 'request', side_effect=fake), patch('builtins.print') as printed:
+            for _ in range(20):
+                if not stats_client.queued():
+                    break
+                self.clock.advance(stats_client.step())
+        states = {m['id']: m['share_state'] for m in local_db.matches()}
+        self.assertEqual(states.pop(bad), 'skipped')
+        self.assertEqual(set(states.values()), {'sent'})  # the rest carried on
+        self.assertEqual(sizes[0], 10)
+        self.assertIn(1, sizes)
+        printed.assert_called_once()
+        self.assertIn('lobbies.3: bad value', printed.call_args.args[0])
+
+    def test_a_server_refusing_everything_doesnt_skip_everything(self):
+        self.identity()
+        for i in range(20):
+            local_db.queue_match(local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory'), SERVER)
+        with (patch.object(stats_client, 'request', side_effect=stats_client.ServerError(413, 'too_large')),
+              patch('builtins.print')):
+            with self.assertRaises(stats_client.ServerError):
+                for _ in range(100):
+                    self.clock.advance(stats_client.step())
+        skipped = sum(m['share_state'] == 'skipped' for m in local_db.matches())
+        self.assertEqual(skipped, stats_client.MAX_REFUSED_IN_A_ROW)
+        self.assertEqual(stats_client.queued(), 20 - skipped)  # the run loop backs off; the rest wait
 
     def test_a_match_without_a_result_stays_queued(self):
         self.identity()
@@ -339,12 +517,13 @@ class Uploader(TempFiles):
             stats_client.step()
         self.assertEqual(stats_client.queued(), 1)
 
-    def test_a_refused_request_keeps_the_matches(self):
+    def test_a_failed_request_keeps_the_matches(self):
         self.identity()
         stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
-        with patch.object(stats_client, 'request', side_effect=stats_client.ServerError(422, 'invalid')):
-            with self.assertRaises(stats_client.ServerError):
-                stats_client.step()  # the uploader backs off; nothing is lost
+        for error in (stats_client.ServerError(500, 'internal'), stats_client.ServerError(401, 'clock_skew')):
+            with patch.object(stats_client, 'request', side_effect=error):
+                with self.assertRaises(stats_client.ServerError):
+                    stats_client.step()  # the uploader backs off; nothing is lost
         self.assertEqual(stats_client.queued(), 1)
 
     def test_payload_is_the_saved_match(self):
@@ -372,6 +551,30 @@ class Uploader(TempFiles):
         with patch.object(stats_client, 'SERVER_URL', 'http://localhost:8080'):
             self.assertEqual(stats_client.load_identity(), {})
         self.assertEqual(stats_client.load_identity()['client_id'], 'id')
+
+
+class WaitEstimate(TempFiles):
+    def test_only_when_more_than_one_batch_waits(self):
+        self.assertEqual(stats_client.wait_estimate(0), '')
+        self.assertEqual(stats_client.wait_estimate(100), '')
+        self.assertEqual(stats_client.wait_estimate(250), 'about 2 minutes')  # a batch a minute
+
+    def test_the_daily_limit(self):
+        self.assertEqual(stats_client.wait_estimate(1840), 'about 4 days (the leaderboard takes 480 a day)')
+        self.assertEqual(stats_client.wait_estimate(600), 'about 30 hours (the leaderboard takes 480 a day)')
+        stats_client._hold('lobbies', 5 * 3600)  # the server said the daily limit is reached
+        self.assertEqual(stats_client.wait_estimate(300), 'about 5 hours (the leaderboard takes 480 a day)')
+
+    @unittest.skipIf(app is None, "needs the app's dependencies")
+    def test_settings_line(self):
+        settings = types.SimpleNamespace(share_stats=types.SimpleNamespace(get=lambda: True))
+        with patch.dict(stats_client.status, {'state': 'ready', 'message': '', 'display_name': 'Idle-Otter-1234',
+                                              'queued': 1840}):
+            self.assertEqual(app.App.share_status_text(settings),
+                             "You're Idle-Otter-1234 · 1,840 matches waiting to send · "
+                             "about 4 days (the leaderboard takes 480 a day)")
+            stats_client.status['queued'] = 40
+            self.assertEqual(app.App.share_status_text(settings), "You're Idle-Otter-1234 · 40 matches waiting to send")
 
 
 class Heartbeat(TempFiles):

@@ -54,10 +54,24 @@ EXPORT = f"""<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Activision
 </body></html>"""
 
 
+class Clock:
+    """Stands in for stats_client._clock: time only moves when a test says so."""
+    now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
 class TempDir(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
+        self.clock = Clock()
+        clock = patch.object(stats_client, '_clock', self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        stats_client.reset_holds()  # no wait held from another test
+        self.addCleanup(stats_client.reset_holds)
         patcher = patch.object(local_db, 'DB_FILE', os.path.join(self.dir.name, 'afk.db'))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -220,14 +234,47 @@ class Import(TempDir):
         report = skill_import.import_export(path)
         self.assertEqual((report['games']['cod.exe']['new'], report['sent'], len(self.lobby_skills())), (0, 0, 1))
 
-    def test_busy_server_keeps_skills_for_the_next_import(self):
+    def test_busy_server_leaves_skills_to_the_uploader(self):
         self.sharing()
         path = self.write('report.html', EXPORT)
         with patch.object(stats_client, 'request', side_effect=stats_client.ServerError(429, retry_after=900)):
             report = skill_import.import_export(path)
-        self.assertEqual(report['sent'], 0)
+        self.assertEqual((report['sent'], report['pending']), (0, 1))
         self.assertIn('15 minutes', report['send_error'])
-        self.assertEqual(skill_import.import_export(path)['sent'], 1)
+        self.assertIn('by themselves', report['send_error'])
+        self.assertTrue(stats_client._wake.is_set())  # the uploader was told
+        report = skill_import.import_export(path)  # importing again doesn't skip the wait
+        self.assertEqual((report['sent'], self.lobby_skills()), (0, []))
+        self.clock.now += 899
+        self.assertEqual(stats_client.step(), 1)
+        self.assertEqual(self.lobby_skills(), [])
+        self.clock.now += 1
+        stats_client.step()
+        [(_, _, body)] = self.lobby_skills()
+        self.assertEqual(body['lobbies'][0]['lobby_id'], 'lobby-1')
+        self.assertEqual(stats_client.pending_skill_count(), 0)
+
+    def test_skills_of_a_match_uploaded_after_the_import_go_out_with_the_uploader(self):
+        self.sharing()
+        # The bot was PLAYING 30 s after the first MW4 match started, and it's still queued.
+        queued = local_db.add_match('cod.exe', ts('2026-11-05 21:30:41'), 600, 'defeat', match_id='lobby-3')
+        local_db.queue_match(queued, 'https://afk.test')
+        report = skill_import.import_export(self.write('report.html', EXPORT))
+        self.assertEqual((report['sent'], report['pending']), (1, 0))  # lobby-1 only: the server has it
+        self.assertEqual(local_db.get_match(queued)['skill'], -136)
+
+        def fake(method, path, body=None, identity=None, timeout=None):
+            self.calls.append((method, path, body))
+            if path == '/v1/lobbies/batch':
+                return {'results': [{'id': item['id'], 'status': 'accepted'} for item in body['lobbies']]}
+            return {'accepted': len(body['lobbies'])}
+
+        with patch.object(stats_client, 'request', side_effect=fake):
+            stats_client.step()  # the match goes out, then its skill
+        self.assertEqual([path for _, path, _ in self.calls[-2:]], ['/v1/lobbies/batch', '/v1/lobby-skills'])
+        self.assertEqual(self.calls[-1][2], {'lobbies': [{'lobby_id': 'lobby-3', 'skill': -136, 'mode': 'Hardpoint',
+                                                          'map': 'Sentry'}]})
+        self.assertTrue(local_db.get_match(queued)['skill_sent'])
 
 
 class SharedLog(TempDir):
@@ -258,12 +305,42 @@ class SharedLog(TempDir):
             stats_client.step()
         self.assertEqual(stats_client.shared_lobbies(), [])
 
-    def test_skills_go_out_in_batches(self):
+    def shared_with_skills(self, count):
         stats_client.save_identity({'client_id': 'id', 'secret': 's', 'display_name': 'x'})
-        items = [{'lobby_id': f'l{i}', 'skill': i, 'mode': None, 'map': None} for i in range(2500)]
-        with patch.object(stats_client, 'request', side_effect=lambda m, p, b, i: {'accepted': len(b['lobbies'])}) as req:
-            self.assertEqual(stats_client.send_lobby_skills(items), 2500)
+        stats_client.enabled.set()
+        for i in range(count):
+            local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'defeat', match_id=f'l{i}')
+            local_db.mark_shared(f'l{i}', 'sent', 'https://afk.test')
+            local_db.update_match(f'l{i}', skill=i)
+
+    def test_skills_go_out_in_batches_and_each_is_marked_as_it_is_taken(self):
+        self.shared_with_skills(2500)
+        replies = [{'accepted': 1000}, {'accepted': 1000}, stats_client.ServerError(429, retry_after=1200)]
+        with patch.object(stats_client, 'request', side_effect=replies) as req:
+            sent, error = stats_client.send_pending_skills()
+        self.assertEqual((sent, error.status), (2000, 429))
         self.assertEqual([len(call.args[2]['lobbies']) for call in req.call_args_list], [1000, 1000, 500])
+        self.assertEqual(stats_client.pending_skill_count(), 500)  # the two the server took stay marked
+        self.assertEqual(req.call_args_list[0].args[2]['lobbies'][0]['lobby_id'], 'l2499')  # newest first
+        with patch.object(stats_client, 'request', side_effect=lambda m, p, b, i: {'accepted': len(b['lobbies'])}) as req:
+            self.assertEqual(stats_client.step(), 1200)  # the uploader keeps to the wait
+            self.clock.now += 1200
+            self.assertEqual(stats_client.step(), stats_client.IDLE)
+        self.assertEqual([len(call.args[2]['lobbies']) for call in req.call_args_list], [500])
+        self.assertEqual(stats_client.pending_skill_count(), 0)
+
+    def test_a_refused_skill_request_is_split_down_to_the_bad_rating(self):
+        self.shared_with_skills(8)
+
+        def fake(method, path, body, identity):
+            if any(item['lobby_id'] == 'l5' for item in body['lobbies']):
+                raise stats_client.ServerError(422, 'invalid', 'lobbies.0.map: too long')
+            return {'accepted': len(body['lobbies'])}
+
+        with patch.object(stats_client, 'request', side_effect=fake), patch('builtins.print') as printed:
+            self.assertEqual(stats_client.send_pending_skills(), (7, None))
+        self.assertEqual(stats_client.pending_skill_count(), 0)
+        self.assertIn('too long', printed.call_args.args[0])
 
 
 class Summary(TempDir):

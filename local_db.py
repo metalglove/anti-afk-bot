@@ -291,10 +291,11 @@ def next_queued(server):
     return _row(row) if row else None
 
 
-def queued_matches(server, limit=None):
-    """Matches waiting to be sent to `server`, oldest first (at most `limit`)."""
-    query = """SELECT * FROM matches WHERE share_state = 'queued' AND server = ?
-                ORDER BY started_at, rowid"""
+def queued_matches(server, limit=None, newest_first=False):
+    """Matches waiting to be sent to `server`, oldest first or newest first (at most `limit`)."""
+    order = 'started_at DESC, rowid DESC' if newest_first else 'started_at, rowid'
+    query = f"""SELECT * FROM matches WHERE share_state = 'queued' AND server = ?
+                ORDER BY {order}"""
     params = (server,)
     if limit is not None:
         query += ' LIMIT ?'
@@ -511,8 +512,35 @@ def link_skills(game, links):
         conn.execute('UPDATE skill_history SET match_id = NULL WHERE game = ?', (game,))
         for match_id, row_id in links.items():
             conn.execute('UPDATE skill_history SET match_id = ? WHERE rowid = ?', (match_id, row_id))
-            conn.execute("""UPDATE matches SET skill = (SELECT skill FROM skill_history WHERE rowid = ?)
-                             WHERE id = ?""", (row_id, match_id))
+            # A skill that changed has to be sent again.
+            conn.execute("""UPDATE matches SET skill = (SELECT skill FROM skill_history WHERE rowid = ?1),
+                                   skill_sent = CASE WHEN skill IS (SELECT skill FROM skill_history WHERE rowid = ?1)
+                                                     THEN skill_sent ELSE 0 END
+                             WHERE id = ?2""", (row_id, match_id))
+
+
+PENDING_SKILLS = """FROM matches WHERE share_state = 'sent' AND server = ? AND skill IS NOT NULL
+                     AND skill_sent = 0"""
+
+
+def pending_skills(server, limit=None):
+    """Skills to send to `server`: matches it has, with a skill from an export not sent yet,
+    newest first, as [{'lobby_id', 'skill', 'mode', 'map'}] (at most `limit`)."""
+    query = f"""SELECT id AS lobby_id, skill,
+                       (SELECT mode FROM skill_history WHERE match_id = matches.id LIMIT 1) AS mode,
+                       (SELECT map FROM skill_history WHERE match_id = matches.id LIMIT 1) AS map
+                {PENDING_SKILLS} ORDER BY started_at DESC, rowid DESC"""
+    params = (server,)
+    if limit is not None:
+        query += ' LIMIT ?'
+        params += (int(limit),)
+    with transaction(write=False) as conn:
+        return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+
+def pending_skill_count(server):
+    with transaction(write=False) as conn:
+        return conn.execute(f'SELECT count(*) {PENDING_SKILLS}', (server,)).fetchone()[0]
 
 
 def mark_skill_sent(match_ids):

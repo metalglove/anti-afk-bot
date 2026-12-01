@@ -1186,7 +1186,10 @@ class App:
         if status['display_name']:
             parts.append(f"You're {status['display_name']}")
         if status['queued']:
-            parts.append(f"{status['queued']} match{'es' if status['queued'] != 1 else ''} waiting to send")
+            parts.append(f"{status['queued']:,} match{'es' if status['queued'] != 1 else ''} waiting to send")
+            estimate = stats_client.wait_estimate(status['queued'])  # only when it's more than one batch
+            if estimate:
+                parts.append(estimate)
         if status['state'] in ('registering', 'error') and status['message']:
             parts.append(status['message'])
         return ' · '.join(parts) or "Starting…"

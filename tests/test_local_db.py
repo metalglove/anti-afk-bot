@@ -166,6 +166,57 @@ class Sharing(TempDb):
         self.assertEqual({m['share_state'] for m in local_db.matches()}, {'queued'})
         self.assertEqual(local_db.queued_count('https://other.test'), 0)
 
+    def test_queued_newest_first(self):
+        ids = [local_db.add_match('cod.exe', 1000.0 + i * 700, 600, 'victory') for i in range(5)]
+        for match_id in (ids[2], ids[0], ids[4], ids[1], ids[3]):
+            local_db.queue_match(match_id, SERVER)
+        self.assertEqual([m['id'] for m in local_db.queued_matches(SERVER, limit=3, newest_first=True)],
+                         [ids[4], ids[3], ids[2]])
+
+    def test_pending_skills_are_those_of_matches_the_server_has(self):
+        def match(start, state, server=SERVER, skill=None):
+            match_id = local_db.add_match('cod.exe', start, 600, 'defeat')
+            if state != 'local':
+                local_db.queue_match(match_id, server)
+            if state in ('sent', 'skipped'):
+                local_db.mark_shared(match_id, state, server)
+            return match_id
+
+        old, new, queued = match(1000.0, 'sent'), match(3000.0, 'sent'), match(5000.0, 'queued')
+        skipped, elsewhere, local, no_skill = (match(7000.0, 'skipped'), match(9000.0, 'sent', 'https://other.test'),
+                                               match(11000.0, 'local'), match(13000.0, 'sent'))
+        local_db.add_skill_rows('cod.exe', [{'start': 1000.0 + i * 2000, 'end': 1600.0 + i * 2000, 'skill': -100 - i,
+                                             'mode': 'Hardpoint', 'map': 'Sentry', 'outcome': 'loss', 'score': 0,
+                                             'kills': 0, 'deaths': 0} for i in range(6)])
+        rows = local_db.skill_rows('cod.exe')
+        local_db.link_skills('cod.exe', dict(zip((old, new, queued, skipped, elsewhere, local),
+                                                 (r['row_id'] for r in rows))))
+        self.assertEqual(local_db.pending_skills(SERVER), [
+            {'lobby_id': new, 'skill': -101, 'mode': 'Hardpoint', 'map': 'Sentry'},
+            {'lobby_id': old, 'skill': -100, 'mode': 'Hardpoint', 'map': 'Sentry'}])  # newest first
+        self.assertEqual(local_db.pending_skill_count(SERVER), 2)
+        local_db.mark_skill_sent([old])
+        self.assertEqual([s['lobby_id'] for s in local_db.pending_skills(SERVER)], [new])
+        local_db.mark_shared(queued, 'sent', SERVER)  # uploaded after the import: its skill waits too
+        self.assertEqual([s['lobby_id'] for s in local_db.pending_skills(SERVER, limit=1)], [queued])
+        self.assertEqual(local_db.pending_skill_count(SERVER), 2)
+        self.assertNotIn(no_skill, [s['lobby_id'] for s in local_db.pending_skills(SERVER)])
+
+    def test_a_skill_linked_again_is_only_sent_again_when_it_changed(self):
+        match_id = local_db.add_match('cod.exe', 1000.0, 600, 'defeat')
+        local_db.queue_match(match_id, SERVER)
+        local_db.mark_shared(match_id, 'sent', SERVER)
+        local_db.add_skill_rows('cod.exe', [{'start': s, 'end': s + 600, 'skill': k, 'mode': None, 'map': None,
+                                             'outcome': None, 'score': None, 'kills': None, 'deaths': None}
+                                            for s, k in ((990.0, -100), (1010.0, -90))])
+        first, second = (r['row_id'] for r in local_db.skill_rows('cod.exe'))
+        local_db.link_skills('cod.exe', {match_id: first})
+        local_db.mark_skill_sent([match_id])
+        local_db.link_skills('cod.exe', {match_id: first})  # the same skill: nothing to send
+        self.assertEqual(local_db.pending_skill_count(SERVER), 0)
+        local_db.link_skills('cod.exe', {match_id: second})  # matched to another row: send the new skill
+        self.assertEqual(local_db.pending_skills(SERVER), [{'lobby_id': match_id, 'skill': -90, 'mode': None, 'map': None}])
+
     def test_queue_unshared_takes_every_local_match_once(self):
         csv = local_db.add_match('cod.exe', 1000.0, 600, 'victory', precise=False)
         local = local_db.add_match('cod24-cod.exe', 3000.0, 600, 'defeat')
