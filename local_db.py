@@ -476,6 +476,21 @@ def skill_imported_at():
     return None if row is None or row[0] is None else float(row[0])
 
 
+def set_meta(key, value):
+    """Remember a single value (a number or text) under `key`. Kept here rather than in the
+    app's settings.json, it survives a new app folder (an update by hand, a fresh unzip)."""
+    with transaction() as conn:
+        conn.execute("""INSERT INTO meta (key, value) VALUES (?, ?)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value""", (key, value))
+
+
+def get_meta(key, default=None):
+    """The value stored under `key`, or `default` if there is none."""
+    with transaction(write=False) as conn:
+        row = conn.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
+    return default if row is None or row[0] is None else row[0]
+
+
 def skill_rows(game):
     """A game's export rows, oldest first, with their rowid as 'row_id'."""
     with transaction(write=False) as conn:
