@@ -921,9 +921,6 @@ SCOREBOARD_DEFAULTS = {
     'end_read_on': None,     # screens to open it on (default: end_screens)
     'end_read_wait': 30,     # seconds to wait for one of those after the match ended
 }
-# Scoreboard column labels -> stat names (OCR may put the triangle icon in front: 'AOBJ.SCORE').
-STAT_WORDS = (('SCORE', 'score'), ('KILLS', 'kills'), ('DEATHS', 'deaths'), ('ASSISTS', 'assists'),
-              ('TIME', 'time'), ('CAPTURES', 'captures'), ('DEFENDS', 'defends'))
 ROSTER_MAX_PLAYERS = 40
 ROSTER_UI_WORDS = (
     'LOBBY', 'PARTY', 'READY', 'MAP', 'MODE', 'VOTE', 'LOADING', 'WAITING', 'PLAYERS', 'PLAYER', 'TEAM',
@@ -957,8 +954,9 @@ def strip_clan_tag(name):
 
 
 def roster_key(name):
-    """A name without clan tag, spaces, case or look-alike letters, so misread variants
-    of it group together. Must match name_key() on the server."""
+    """A name without clan tag, spaces, case or look-alike letters, so the misread variants
+    of one row on several screenshots of a match group together. Only used within a match:
+    the name that's kept and sent is the one read most often, exactly as the game shows it."""
     return ''.join(strip_clan_tag(name).split()).casefold().translate(ROSTER_LOOKALIKES)
 
 
@@ -975,9 +973,10 @@ def looks_like_name(name, ignore):
     key = roster_key(name)
     if not 3 <= len(key) <= 24 or len(name) > 32 or not any(ch.isalpha() for ch in name):
         return False
+    words = strip_clan_tag(name).split()
+    if len(words) > 2 and sum(len(word) > 1 for word in words) >= 2:  # a sentence is UI text,
+        return False                                                  # 'D O O M' is a name
     bare = strip_clan_tag(name)
-    if len(bare.split()) > 2:  # a sentence is UI text
-        return False
     return _letters(name) not in ignore and _letters(bare) not in ignore
 
 
@@ -1007,43 +1006,10 @@ def scoreboard_tables(items, size, config):
         x1 = min(right) - 0.3 * hh if right else hx0 + config['column_width'] * width
         below = [box[1] for box in headers if box[1] > hy1 and box[0] < x1 and box[2] > hx0]
         y1 = min(below) - hh if below else min(height, hy1 + config['table_height'] * height)
-        # The labels right of PLAYER on its line, up to the next table, are the stat columns.
-        end = min((box[0] for box in headers if box[0] > hx1 and abs(box[1] - hy0) <= 0.03 * height),
-                  default=float(width))
-        labels = sorted(((stat_key(text), box) for text, box, _ in items
-                         if box[0] > hx1 and box[2] < end and abs((box[1] + box[3]) / 2 - center) < hh),
-                        key=lambda label: label[1][0])
-        labels = [(key, box) for key, box in labels if key]
-        centers = [(box[0] + box[2]) / 2 for _, box in labels]
-        columns, seen = [], set()
-        for i, (key, (lx0, _, lx1, _)) in enumerate(labels):
-            left = (centers[i - 1] + centers[i]) / 2 if i else max(x1, lx0 - (lx1 - lx0))
-            right_edge = (centers[i] + centers[i + 1]) / 2 if i + 1 < len(labels) else min(end, lx1 + (lx1 - lx0))
-            if key not in seen:
-                seen.add(key)
-                columns.append((key, left, right_edge))
         tables.append({'box': (max(0.0, hx0 - 0.3 * hh), hy1 + 0.3 * hh, min(float(width), x1), y1),
-                       'header_height': hh, 'header': (hx0, hy0, hx1, hy1), 'columns': columns})
+                       'header_height': hh, 'header': (hx0, hy0, hx1, hy1)})
     return tables
 
-
-def stat_key(label):
-    """The stat a scoreboard column label stands for, or None."""
-    letters = _letters(label)
-    objective = 'OBJ' in letters or 'OBI' in letters
-    if objective and 'SCORE' in letters:
-        return 'obj_score'
-    if objective and 'TIME' in letters:
-        return 'obj_time'
-    return next((key for word, key in STAT_WORDS if word in letters), None)
-
-
-def stat_value(text):
-    """A number read in a stat column, or None ('096' is a misread, not 96)."""
-    text = text.replace(',', '').replace(' ', '')
-    if re.fullmatch(r'\d{1,6}', text) and (len(text) == 1 or text[0] != '0'):
-        return int(text)
-    return None
 
 
 def ocr_region(image, box, header_height):
@@ -1064,49 +1030,34 @@ def ocr_region(image, box, header_height):
 def column_rows(items, table, size, config, screen_rules=None):
     """The names in one name column with their rows' y, top to bottom: [(name, y)].
     items: [(text, (x, y))] read from the column; the table ends at the first bigger gap
-    between rows."""
+    between rows. OCR can split a widely spaced name ('[ABC]D O O M') into pieces on one
+    line: when no piece is a name on its own, the pieces put together are tried."""
     height = size[1]
     ignore = roster_ignore(config, screen_rules)
+    same_line = 0.5 * table['header_height']
+    lines = []  # [[(text, x, y)]], top to bottom
+    for text, (x, y) in sorted(items, key=lambda item: item[1][1]):
+        if lines and abs(y - lines[-1][0][2]) <= same_line:
+            lines[-1].append((text, x, y))
+        else:
+            lines.append([(text, x, y)])
     rows, last = [], table['box'][1] - 0.02 * height
-    for text, (_, y) in sorted(items, key=lambda item: item[1][1]):
+    for line in lines:
+        y = sum(item[2] for item in line) / len(line)
         if y - last > config['row_gap'] * height:
             break  # the table ended (the player card and stats are further down)
         last = y
-        name = ' '.join(text.split())
-        if looks_like_name(name, ignore):
-            rows.append((name, y))
+        pieces = [' '.join(text.split()) for text, _, _ in sorted(line, key=lambda item: item[1])]
+        names = [piece for piece in pieces if looks_like_name(piece, ignore)]
+        if not names and len(pieces) > 1 and looks_like_name(' '.join(pieces), ignore):
+            names = [' '.join(pieces)]
+        rows += [(name, y) for name in names]
     return rows
 
 
 def column_names(items, table, size, config, screen_rules=None):
     """The names in one name column, top to bottom."""
     return [name for name, _ in column_rows(items, table, size, config, screen_rules)]
-
-
-def row_stats(image, table, rows):
-    """Each row's numbers from the table's stat columns: [{stat: value}], one per row.
-    Each column is read on its own, enlarged, like the names; a number belongs to the row
-    nearest to it, within 0.6 row spacings. Cells that aren't read stay out."""
-    stats = [{} for _ in rows]
-    if not rows or not table.get('columns'):
-        return stats
-    ys = [y for _, y in rows]
-    gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
-    spacing = gaps[len(gaps) // 2] if gaps else 2 * table['header_height']
-    top, bottom = table['box'][1], min(table['box'][3], ys[-1] + 0.6 * spacing)
-    for key, left, right in table['columns']:
-        best = {}
-        for text, (_, y) in ocr_region(image, (left, top, right, bottom), table['header_height']):
-            value = stat_value(text)
-            if value is None:
-                continue
-            row = min(range(len(ys)), key=lambda i: abs(ys[i] - y))
-            distance = abs(ys[row] - y)
-            if distance <= 0.6 * spacing and (row not in best or distance < best[row][0]):
-                best[row] = (distance, value)
-        for row, (_, value) in best.items():
-            stats[row][key] = value
-    return stats
 
 
 def team_scores(image, items, tables, size, first_team='ally'):
@@ -1168,8 +1119,8 @@ def scoreboard_from_image(image, config, tables=None, screen_rules=None):
 
 
 def final_scoreboard_from_image(image, config, tables=None, screen_rules=None):
-    """Like scoreboard_from_image, with each player's numbers and the team scores:
-    ([{'name', 'team', 'stats'}], (your team, other team) or None, tables), or
+    """Like scoreboard_from_image, with the team scores: ([{'name', 'team'}],
+    (your team, other team) or None, tables), or
     (None, None, []) if the scoreboard isn't on screen. With tables given, the full read
     (and so the team scores) is skipped."""
     size = image.size
@@ -1185,10 +1136,8 @@ def final_scoreboard_from_image(image, config, tables=None, screen_rules=None):
     teams = [first, 'enemy' if first == 'ally' else 'ally'] if len(tables) == 2 else [None]
     players = []
     for table, team in zip(tables, teams):
-        rows = column_rows(ocr_region(image, table['box'], table['header_height']), table, size, config,
-                           screen_rules)
-        players += [{'name': name, 'team': team, 'stats': stats}
-                    for (name, _), stats in zip(rows, row_stats(image, table, rows))]
+        items = ocr_region(image, table['box'], table['header_height'])
+        players += [{'name': name, 'team': team} for name in column_names(items, table, size, config, screen_rules)]
     return players, scores, tables
 
 
@@ -1198,47 +1147,80 @@ def scoreboard_open(image, config):
 
 
 class Roster:
-    """Combines the players read on several screenshots of the scoreboard."""
+    """Combines the players read on several screenshots of the scoreboard. Spellings of a
+    name that only differ in what OCR gets wrong (clan tag brackets, spaces, case, l/1/I/0)
+    are one player, unless they're on the same screenshot: then they're different players
+    ('Boss' and 'B0ss' in one lobby)."""
 
     def __init__(self):
-        self.names = {}  # key -> {'spellings': Counter, 'seen': n, 'teams': Counter, 'stats': {stat: Counter}}
+        self.names = {}  # key -> [{'spellings': Counter, 'seen': n, 'teams': Counter, 'last': read}], one per player
         self.reads = 0
 
     def add(self, players):
         self.reads += 1
+        unique, read = [], set()
         for player in players:
-            entry = self.names.setdefault(roster_key(player['name']), {
-                'spellings': collections.Counter(), 'seen': 0, 'teams': collections.Counter(), 'stats': {}})
-            if entry['seen'] == self.reads:
-                continue  # the same name twice on one screenshot
-            entry['spellings'][player['name']] += 1
-            entry['seen'] += 1
-            entry['teams'][player['team']] += 1
-            for key, value in (player.get('stats') or {}).items():
-                entry['stats'].setdefault(key, collections.Counter())[value] += 1
+            if player['name'] not in read:  # the same name twice on one screenshot counts once
+                read.add(player['name'])
+                unique.append(player)
+        # Names to the player already read with that exact spelling first; the rest then to a
+        # player they're probably a misread of, or to a new player.
+        later = []
+        for player in unique:
+            entry = next((e for e in self.names.get(roster_key(player['name']), [])
+                          if e['last'] < self.reads and player['name'] in e['spellings']), None)
+            if entry:
+                self._count(entry, player)
+            else:
+                later.append(player)
+        for player in later:
+            entries = self.names.setdefault(roster_key(player['name']), [])
+            entry = next((e for e in entries if e['last'] < self.reads), None)
+            if entry is None:
+                entry = {'spellings': collections.Counter(), 'seen': 0, 'teams': collections.Counter(), 'last': 0}
+                entries.append(entry)
+            self._count(entry, player)
 
-    def players(self, min_reads=2, stats=False):
-        """Everyone read often enough: [{'name', 'team'}] (plus 'stats', the value read most
-        often for each number, with stats=True), most often read first."""
+    def _count(self, entry, player):
+        entry['spellings'][player['name']] += 1
+        entry['seen'] += 1
+        entry['teams'][player['team']] += 1
+        entry['last'] = self.reads  # taken on this screenshot
+
+    def players(self, min_reads=2):
+        """Everyone read often enough: [{'name', 'team'}], most often read first."""
         min_reads = min(min_reads, self.reads)
         found = []
-        for e in sorted(self.names.values(), key=lambda e: -e['seen']):
+        for e in sorted((e for entries in self.names.values() for e in entries), key=lambda e: -e['seen']):
             if e['seen'] < min_reads:
                 continue
-            player = {'name': e['spellings'].most_common(1)[0][0], 'team': e['teams'].most_common(1)[0][0]}
-            if stats:
-                player['stats'] = {key: values.most_common(1)[0][0] for key, values in e['stats'].items()}
-            found.append(player)
+            found.append({'name': e['spellings'].most_common(1)[0][0], 'team': e['teams'].most_common(1)[0][0]})
         return found[:ROSTER_MAX_PLAYERS]
 
 
 def merge_players(early, final):
-    """The players of both scoreboard reads of a match, by name: the final read wins for the
-    spelling, the team and the numbers."""
-    merged = {roster_key(p['name']): dict(p) for p in early or []}
-    for player in final:
-        merged[roster_key(player['name'])] = dict(player)
-    return list(merged.values())[:ROSTER_MAX_PLAYERS]
+    """The players of both scoreboard reads of a match: the final read wins for the spelling
+    and the team. An early name is matched to a final one with the same spelling, otherwise
+    to one it's probably a misread of (see Roster); one final name stands in for one early
+    name at most, so different players with look-alike names stay apart."""
+    final = [dict(p) for p in final]
+    early = [dict(p) for p in early or []]
+    match = [None] * len(early)  # index into final, per early player
+    taken = set()
+    for exact in (True, False):
+        for i, player in enumerate(early):
+            if match[i] is not None:
+                continue
+            for j, other in enumerate(final):
+                same = (other['name'] == player['name'] if exact
+                        else roster_key(other['name']) == roster_key(player['name']))
+                if j not in taken and same:
+                    match[i] = j
+                    taken.add(j)
+                    break
+    merged = [final[j] if j is not None else player for player, j in zip(early, match)]
+    merged += [player for j, player in enumerate(final) if j not in taken]
+    return merged[:ROSTER_MAX_PLAYERS]
 
 
 def scoreboard_due(name, current, lasted):
@@ -1441,7 +1423,7 @@ def _read_final_scoreboard(record):
     if not roster.reads:
         print(f"   Couldn't read the final scoreboard ({key_name.upper()}).")
         return
-    record['players'] = merge_players(record['players'], roster.players(config['min_reads'], stats=True))
+    record['players'] = merge_players(record['players'], roster.players(config['min_reads']))
     record['team_scores'] = scores.most_common(1)[0][0] if scores else None
     record['final_read'] = True
     final = f", final score {record['team_scores'][0]}-{record['team_scores'][1]}" if record['team_scores'] else ''

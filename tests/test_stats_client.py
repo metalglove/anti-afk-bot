@@ -80,13 +80,14 @@ class Outbox(TempFiles):
         self.assertFalse(any(m['share_state'] == 'skipped' for m in local_db.matches()))
 
     def test_final_scoreboard_payload(self):
-        players = [{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 3895, 'time': 7, 'bad': 'x', 'flag': True}},
-                   {'name': 'Bravo', 'team': 'enemy', 'stats': {}}, {'name': 'Early', 'team': None}]
+        # Numbers in a match saved by an older version aren't sent: names and teams only.
+        players = [{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 3895, 'time': 7}},
+                   {'name': 'Bravo', 'team': 'enemy'}, {'name': 'Early', 'team': None}]
         stats_client.enqueue('cod24-cod.exe', time.time() - 1400, 600, 'victory', players,
                              team_scores=(97, 250), final_read=True)
         stats_client.enqueue('cod.exe', time.time() - 700, 600, 'defeat', [{'name': 'Alpha', 'team': 'ally'}])
         final, plain = [stats_client._payload(m) for m in local_db.queued_matches(SERVER)]
-        self.assertEqual(final['players'], [{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 3895, 'time': 7}},
+        self.assertEqual(final['players'], [{'name': 'Alpha', 'team': 'ally'},
                                             {'name': 'Bravo', 'team': 'enemy'}, {'name': 'Early', 'team': None}])
         self.assertEqual((final['team_scores'], final['final_read']), ([97, 250], True))
         self.assertEqual(plain['players'], [{'name': 'Alpha', 'team': 'ally'}])
@@ -209,6 +210,24 @@ class Uploader(TempFiles):
         with patch.object(stats_client, 'request', side_effect=stats_client.ServerError(429, retry_after=250)):
             self.assertEqual(stats_client.step(), 250)
         self.assertEqual(stats_client.queued(), 1)
+
+    def test_server_down_keeps_the_matches_and_says_it_cant_be_reached(self):
+        self.identity()
+        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        for status, friendly in ((0, True), (502, True), (521, True), (530, True), (500, False), (418, False)):
+            waits = []
+
+            def wait(seconds):
+                waits.append(seconds)
+                return False  # stop after one try
+
+            with (patch.object(stats_client, 'request', side_effect=stats_client.ServerError(status)),
+                  patch.object(stats_client, '_wait', side_effect=wait)):
+                stats_client.run()
+            message = stats_client.status['message']
+            self.assertEqual(message == "Can't reach the leaderboard; trying again later.", friendly, (status, message))
+            self.assertEqual(waits, [stats_client.RETRY_MIN], status)  # tries again later
+            self.assertEqual(stats_client.queued(), 1, status)  # the match waits on this PC
 
     def test_batch_results_map_to_share_states(self):
         self.identity()
@@ -508,8 +527,21 @@ class Scoreboard(unittest.TestCase):
         ignore = anti_afk.roster_ignore(config, rules)
         for text in ('ELIM/D RATIO', 'ENABLE CURSOR', '12:30', '0.00', 'ab', 'LVL', 'OBI. TIME'):
             self.assertFalse(anti_afk.looks_like_name(text, ignore), text)
-        for text in ('xX_Sniper_Xx', '[ABC] Player One', 'mo_frog', '[DOG$]ThornyCactus'):
+        for text in ('xX_Sniper_Xx', '[ABC] Player One', 'mo_frog', '[DOG$]ThornyCactus', '[ABCDE]D O O M',
+                     'D O O M', '[ABC]X Y Z'):
             self.assertTrue(anti_afk.looks_like_name(text, ignore), text)
+        self.assertFalse(anti_afk.looks_like_name('Press TAB to view', ignore))  # a sentence
+        self.assertEqual(anti_afk.roster_key('[ABCDE]D O O M'), anti_afk.roster_key('DOOM'))
+
+    def test_a_spaced_out_name_split_into_pieces_is_put_back_together(self):
+        rules, config = board_rules(BOARDS['mw4'])
+        table = {'box': (100.0, 100.0, 400.0, 600.0), 'header_height': 20.0}
+        items = [('Alpha', (150, 120)),
+                 ('O', (250, 151)), ('[ABCDE]D', (170, 150)), ('M', (290, 149)), ('O', (230, 150)),
+                 ('Bravo', (150, 180)), ('4)', (300, 181)),  # a name and an icon: just the name
+                 ('Charlie', (150, 210))]
+        self.assertEqual(anti_afk.column_names(items, table, (1342, 844), config, rules),
+                         ['Alpha', '[ABCDE]D O O M', 'Bravo', 'Charlie'])
 
     def test_roster_keeps_names_read_twice(self):
         roster = anti_afk.Roster()
@@ -519,14 +551,35 @@ class Scoreboard(unittest.TestCase):
         self.assertEqual(roster.players(2), [{'name': 'Alpha', 'team': 'ally'}, {'name': 'Bravo', 'team': 'enemy'}])
         self.assertEqual(len(roster.players(1)), 3)
 
+    def test_look_alike_names_on_one_screenshot_are_different_players(self):
+        roster = anti_afk.Roster()
+        boss, b0ss, tagged = ({'name': n, 'team': 'enemy'} for n in ('Boss', 'B0ss', '[ABC]Boss'))
+        roster.add([boss])
+        roster.add([b0ss, boss, tagged])  # the look-alike first: it mustn't take Boss's place
+        roster.add([boss, b0ss, tagged, dict(boss)])  # a name read twice on one screenshot counts once
+        self.assertEqual(sorted(p['name'] for p in roster.players(2)), ['B0ss', 'Boss', '[ABC]Boss'])
+        self.assertEqual([p['name'] for p in roster.players(2)][0], 'Boss')  # read on all three
+
+    def test_names_are_kept_exactly_as_read_most_often(self):
+        roster = anti_afk.Roster()
+        for name in ('[ABCDE]X Y Z W', '[ABCDEJX Y Z W', '[ABCDE]X Y Z W'):  # one misread bracket
+            roster.add([{'name': name, 'team': 'enemy'}])
+        self.assertEqual(roster.players(2), [{'name': '[ABCDE]X Y Z W', 'team': 'enemy'}])
+
+    def test_merge_keeps_look_alike_players_apart(self):
+        early = [{'name': 'Boss', 'team': 'enemy'}, {'name': 'B0ss', 'team': 'enemy'}]
+        final = [{'name': 'B0ss', 'team': 'enemy'}]  # Boss left before the end
+        self.assertEqual(anti_afk.merge_players(early, final), early)
+        final = [{'name': 'Bo5s', 'team': 'ally'}, {'name': 'Boss', 'team': 'enemy'}]
+        self.assertEqual([p['name'] for p in anti_afk.merge_players([{'name': 'Boss', 'team': 'enemy'}], final)],
+                         ['Boss', 'Bo5s'])
+
 
 def pooled_region(board):
-    """ocr_region stand-in that answers every crop (names and stat columns) from the board's
-    recorded crop reads: the items whose center lies in the box."""
+    """ocr_region stand-in that answers every crop from the board's recorded crop reads: the
+    items whose center lies in the box."""
     w, h = board['size']
     pool = [(text, (x * w, y * h)) for column in board['columns'] for text, x, y in column]
-    pool += [(text, (x * w, y * h)) for table in board.get('stat_columns', [])
-             for _, column in table for text, x, y in column]
 
     def region(image, box, header_height):
         return [(t, (x, y)) for t, (x, y) in pool if box[0] <= x <= box[2] and box[1] <= y <= box[3]]
@@ -543,42 +596,26 @@ class FinalScoreboard(unittest.TestCase):
               patch.object(anti_afk, 'ocr_region', side_effect=pooled_region(board))):
             return anti_afk.final_scoreboard_from_image(screenshot(board), config, screen_rules=rules)
 
-    def test_stat_labels(self):
-        for label, key in (('SCORE', 'score'), ('AOBJ.SCORE', 'obj_score'), ('OBJ. SCORE', 'obj_score'),
-                           ('OBI. TIME', 'obj_time'), ('OBJ.TIME', 'obj_time'), ('KILLS', 'kills'),
-                           ('DEATHS', 'deaths'), ('ASSISTS', 'assists'), ('TIME', 'time'), ('CAPTURES', 'captures'),
-                           ('DEFENDS', 'defends'), ('LEVEL', None), ('PLAYER', None), ('#', None)):
-            self.assertEqual(anti_afk.stat_key(label), key, label)
-        for text, value in (('3895', 3895), ('0', 0), ('5,610', 5610), ('096', None), ('EL', None),
-                            ('1234567', None), ('', None)):
-            self.assertEqual(anti_afk.stat_value(text), value, text)
-
-    def test_tables_know_their_stat_columns(self):
-        for name, keys in (('bo6_final', ['score', 'obj_score', 'time']), ('mw4', ['score', 'kills', 'obj_time'])):
+    def test_name_columns_stop_before_the_numbers(self):
+        for name in ('bo6_final', 'mw4'):
             board = BOARDS[name]
             _, config = board_rules(board)
-            tables = anti_afk.scoreboard_tables(full_items(board), tuple(board['size']), config)
-            for table in tables:
-                self.assertEqual([key for key, _, _ in table['columns']], keys, name)
-                self.assertTrue(all(left < right for _, left, right in table['columns']))
-                self.assertLessEqual(table['box'][2], table['columns'][0][1])  # the names stop before SCORE
+            w, h = board['size']
+            tables = anti_afk.scoreboard_tables(full_items(board), (w, h), config)
+            scores = sorted(x0 * w for text, x0, _, _, _ in board['full'] if text == 'SCORE')
+            for table, score in zip(tables, scores):
+                self.assertLessEqual(table['box'][2], score, name)
 
-    def test_reads_everyones_numbers_and_the_team_scores(self):
+    def test_reads_names_teams_and_the_team_scores_but_no_player_numbers(self):
         players, scores, tables = self.read()
         self.assertEqual(scores, (97, 250))
         self.assertEqual(len(tables), 2)
         key = anti_afk.roster_key
-        truth = {key(name): stats for name, stats in self.BOARD['stats'].items()}
-        right = wrong = 0
-        for player in players:
-            want = truth[key(player['name'])]
-            for stat, value in player['stats'].items():
-                right += value == want[stat]
-                wrong += value != want[stat]
-        self.assertEqual(wrong, 0)
-        self.assertGreaterEqual(right, 34)  # of 36; unread cells are left out, never guessed
+        self.assertTrue(all(set(p) == {'name', 'team'} for p in players))
         self.assertEqual({key(p['name']) for p in players if p['team'] == 'ally'},
                          {key(n) for n in self.BOARD['truth'][0]})
+        self.assertEqual({key(p['name']) for p in players if p['team'] == 'enemy'},
+                         {key(n) for n in self.BOARD['truth'][1]})
 
     def tables(self):
         size = (2000, 1000)
@@ -603,18 +640,10 @@ class FinalScoreboard(unittest.TestCase):
 
     def test_merge_keeps_early_names_and_takes_the_final_read(self):
         early = [{'name': 'Alpha', 'team': 'ally'}, {'name': 'Left Early', 'team': 'enemy'}]
-        final = [{'name': 'AIpha', 'team': 'enemy', 'stats': {'score': 5}}, {'name': 'Late', 'team': 'ally', 'stats': {}}]
+        final = [{'name': 'AIpha', 'team': 'enemy'}, {'name': 'Late', 'team': 'ally'}]
         self.assertEqual(anti_afk.merge_players(early, final), [
-            {'name': 'AIpha', 'team': 'enemy', 'stats': {'score': 5}}, {'name': 'Left Early', 'team': 'enemy'},
-            {'name': 'Late', 'team': 'ally', 'stats': {}}])
-
-    def test_roster_votes_on_numbers(self):
-        roster = anti_afk.Roster()
-        roster.add([{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 100, 'time': 7}}])
-        roster.add([{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 100}}])
-        roster.add([{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 700}}])
-        self.assertEqual(roster.players(2, stats=True), [{'name': 'Alpha', 'team': 'ally', 'stats': {'score': 100, 'time': 7}}])
-        self.assertEqual(roster.players(2), [{'name': 'Alpha', 'team': 'ally'}])
+            {'name': 'AIpha', 'team': 'enemy'}, {'name': 'Left Early', 'team': 'enemy'},
+            {'name': 'Late', 'team': 'ally'}])
 
 
 class FinalRead(unittest.TestCase):
@@ -686,7 +715,7 @@ class FinalRead(unittest.TestCase):
         self.assertIn(anti_afk.roster_key('Gone Early'), names)  # only in the 30-second read
         self.assertEqual(len(players), 13)
         quetzal = next(p for p in players if p['name'] == 'Quetzal')
-        self.assertEqual(quetzal['stats'], {'score': 3740, 'obj_score': 1125, 'time': 67})
+        self.assertEqual(quetzal, {'name': 'Quetzal', 'team': 'ally'})  # no numbers
         self.assertIsNone(anti_afk.pending['record'])
         self.assertFalse(anti_afk.flush_pending())  # nothing left to send twice
 
@@ -783,7 +812,7 @@ class FinalReadMW4(unittest.TestCase):
         self.assertEqual(self.tick({'name': 'best_play'}).call_count, 0)  # one read only
 
         def final_read(rec):
-            rec['players'] = anti_afk.merge_players(rec['players'], [{'name': 'Bravo', 'team': 'enemy', 'stats': {'kills': 12}}])
+            rec['players'] = anti_afk.merge_players(rec['players'], [{'name': 'Bravo', 'team': 'enemy'}])
             rec['final_read'] = True
         with patch.object(anti_afk, '_read_final_scoreboard', side_effect=final_read):
             anti_afk.read_final_scoreboard(record)

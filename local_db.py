@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS matches (
     duration_s  INTEGER NOT NULL,
     result      TEXT NOT NULL,
     precise     INTEGER NOT NULL DEFAULT 1, -- 0: imported from matches.csv (local time, to the minute)
-    players     TEXT,                       -- JSON [{name, team, stats?}] from the scoreboard
+    players     TEXT,                       -- JSON [{name, team}] from the scoreboard
     team_scores TEXT,                       -- JSON [your team, other team]
     final_read  INTEGER NOT NULL DEFAULT 0,
     share_state TEXT NOT NULL DEFAULT 'local',  -- local | queued | sent | skipped
