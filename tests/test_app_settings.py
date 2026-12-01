@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
@@ -142,6 +142,88 @@ class SkillPage(unittest.TestCase):
 
     def test_every_recommendation_has_advice(self):
         self.assertEqual(set(app.SKILL_ADVICE), {'play', 'afk', 'keep'})
+
+
+class FakeRoot:
+    def after(self, ms, callback, *args):
+        callback(*args)  # right away, as if the window's loop ran it
+
+
+class InlineThread:
+    def __init__(self, target, daemon=None):
+        self.start = target
+
+
+@unittest.skipIf(app is None, "needs the app's dependencies")
+class UpdateChip(unittest.TestCase):
+    """The app's update methods, with stand-ins for the window, threads and the swap script."""
+    UPDATE = {'version': '1.3.2', 'url': 'https://example.com/AntiAFK-v1.3.2-windows.zip', 'size': 1}
+
+    def setUp(self):
+        self.app = app.App.__new__(app.App)  # no window
+        self.app.root = FakeRoot()
+        self.app.updates = app.updater.UpdateFlow(auto_download=True)
+        self.app.update_chip = MagicMock()
+        self.app.update_chip.winfo_manager.return_value = ''
+        self.app.version_label = MagicMock()
+        self.app.on_close = MagicMock()
+        self.running = False
+        self.download = MagicMock(return_value='work')
+        self.apply = MagicMock()
+        self.stop = MagicMock()
+        self.dialogs = MagicMock()
+        for p in (patch.object(app.threading, 'Thread', InlineThread),
+                  patch.object(app.bot, 'is_started', lambda: self.running),
+                  patch.object(app.bot, 'stop', self.stop),
+                  patch.object(app.updater, 'download', self.download),
+                  patch.object(app.updater, 'apply', self.apply),
+                  patch.object(app, 'messagebox', self.dialogs)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def chip(self):
+        return self.app.update_chip.configure.call_args.kwargs['text'].strip()
+
+    def test_startup_check_downloads_and_waits_for_a_click(self):
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.download.assert_called_once()
+        self.assertEqual(self.chip(), "⬆ Restart to update to 1.3.2")
+        self.apply.assert_not_called()
+        self.app.on_close.assert_not_called()
+        self.assertEqual(self.dialogs.mock_calls, [])  # no questions
+        self.app.offer_update()  # the click
+        self.assertFalse(self.dialogs.askyesno.called)  # the bot isn't running: no question
+        self.apply.assert_called_once_with('work')
+        self.app.on_close.assert_called_once()
+
+    def test_running_bot_is_asked_about_and_stopped_first(self):
+        self.running = True
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.apply.assert_not_called()
+        self.dialogs.askyesno.return_value = False
+        self.app.offer_update()
+        self.stop.assert_not_called()
+        self.apply.assert_not_called()
+        self.dialogs.askyesno.return_value = True
+        self.app.offer_update()
+        self.stop.assert_called_once()
+        self.apply.assert_called_once_with('work')
+
+    def test_failed_download_shows_the_update_chip_without_a_dialog(self):
+        self.download.side_effect = OSError("offline")
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.assertEqual(self.chip(), "⬆ Update to 1.3.2")
+        self.assertFalse(self.dialogs.showerror.called)
+        self.app.offer_update()  # the click retries, and now says what went wrong
+        self.assertEqual(self.download.call_count, 2)
+        self.dialogs.showerror.assert_called_once()
+        self.apply.assert_not_called()
+
+    def test_source_runs_never_download(self):
+        self.app.updates = app.updater.UpdateFlow(auto_download=False)
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.download.assert_not_called()
+        self.assertEqual(self.chip(), "⬆ Update to 1.3.2")
 
 
 if __name__ == '__main__':

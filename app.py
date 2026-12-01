@@ -529,8 +529,8 @@ class App:
         self.hotkeys = bot.Listener(on_press=bot.on_hotkey)
         self.hotkeys.start()
         self.refresh_screens()
-        self.update = None  # a newer release, once found
-        self.updating = False
+        # A newer release: downloads by itself in the app, installs after a click.
+        self.updates = updater.UpdateFlow(auto_download=updater.is_app_build())
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
         if share_notice_due(settings, self.share_stats.get()):
@@ -1017,8 +1017,10 @@ class App:
                     "batches. Turn it off to stop sharing.", self.share_widget)
 
         if updater.is_app_build():
-            setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts. "
-                                                  "Updating keeps your settings and match history.",
+            setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts and "
+                                                  "downloads it in the background. Click \"Restart to update\" "
+                                                  "at the top to install it. Updating keeps your settings "
+                                                  "and match history.",
                     version_widget)
         else:
             setting("Version", "Running from source, so it doesn't update itself. Download the app from "
@@ -1223,7 +1225,7 @@ class App:
 
     # -- updates -----------------------------------------------------------------
     def check_for_update(self, manual=False):
-        if self.updating:
+        if self.updates.state == updater.INSTALLING:
             return
         self.version_label.configure(text="Checking…")
 
@@ -1236,58 +1238,131 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def update_checked(self, found, problem, manual):
-        self.update = found
         if problem:
             self.version_label.configure(text="Couldn't check")
             if manual:
                 messagebox.showwarning("Anti-AFK", f"Couldn't check for updates. Is the internet working?\n\n"
                                                    f"({problem})")
         elif found:
-            self.version_label.configure(text=f"Version {found['version']} is available")
-            self.update_chip.configure(text=f"  ⬆ Update to {found['version']}  ")
-            self.update_chip.pack(side='left', padx=4)
-            print(f"A new version ({found['version']}) is available. Click \"Update\" at the top to install it.")
+            if self.updates.found(found):
+                print(f"A new version ({found['version']}) is available."
+                      + ("" if self.updates.should_download() else " Click \"Update\" at the top to install it."))
+            if self.updates.should_download():
+                self.download_update()
+            self.show_update()
             if manual:
-                self.offer_update()
+                self.offer_update_after_check()
         else:
             self.version_label.configure(text="Up to date")
             if manual:
                 messagebox.showinfo("Anti-AFK", f"You have the newest version ({updater.VERSION}).")
 
+    def show_update(self):
+        """Show the update chip and the Settings line for where the update is."""
+        text = self.updates.chip_text()
+        if not text:
+            self.update_chip.pack_forget()
+            return
+        if self.update_chip.cget('text') != f"  {text}  ":
+            self.update_chip.configure(text=f"  {text}  ")
+        if not self.update_chip.winfo_manager():
+            self.update_chip.pack(side='left', padx=4)
+        self.version_label.configure(text=self.updates.status_text())
+
+    def offer_update_after_check(self):
+        """After "Check for updates" found a version: ask whether to update now."""
+        version, running = self.updates.update['version'], bot.is_started()
+        if self.updates.state == updater.READY:
+            question = f"Version {version} is downloaded (you have {updater.VERSION}).\n\nRestart now to update?"
+        elif self.updates.state in (updater.AVAILABLE, updater.DOWNLOADING):
+            question = (f"Version {version} is available (you have {updater.VERSION}).\n\nUpdate now? It "
+                        "downloads first; the app then closes and opens again by itself.")
+        else:
+            return
+        question += (" The bot stops." if running else "") + " Your settings and match history are kept."
+        if messagebox.askyesno("Update Anti-AFK", question):
+            self.start_install()
+
     def offer_update(self):
-        if not self.update or self.updating:
+        """A click on the update chip: update now (or as soon as it's downloaded). Asks first
+        only when the bot is running, since updating stops it."""
+        if not self.updates.can_update():
             return
-        version = self.update['version']
-        if not messagebox.askyesno("Update Anti-AFK",
-                                   f"Version {version} is available (you have {updater.VERSION}).\n\n"
-                                   "Update now? The bot stops, the app closes, and it opens again by itself "
-                                   "in a few seconds. Your settings and match history are kept."):
+        if self.updates.needs_confirmation(bot.is_started()):
+            if not messagebox.askyesno("Update Anti-AFK",
+                                       f"The bot is running. Stop it and update to {self.updates.update['version']}?"
+                                       "\n\nThe app closes and opens again by itself in a few seconds. Your "
+                                       "settings and match history are kept."):
+                return
+        self.start_install()
+
+    def start_install(self):
+        if not self.updates.can_update():
             return
-        self.updating = True
-        bot.stop()
-        self.update_chip.configure(text="  Downloading update…  ")
-        print(f"Downloading version {version}...")
+        if bot.is_started():
+            bot.stop()
+        action = self.updates.request_install()
+        if action == 'install':
+            self.install_update()
+        elif action == 'download':
+            self.download_update()
+        elif self.updates.state == updater.DOWNLOADING:
+            print(f"Version {self.updates.update['version']} installs as soon as it's downloaded.")
+        self.show_update()
+
+    def download_update(self):
+        """Download the update in the background (one download at a time)."""
+        if not self.updates.start_download():
+            return
+        update = self.updates.update
+        print(f"Downloading version {update['version']} in the background...")
 
         def progress(fraction):
-            self.root.after(0, lambda: self.update_chip.configure(
-                text=f"  Downloading update… {fraction:.0%}  "))
+            self.root.after(0, self.update_progress, fraction)
 
         def run():
             try:
-                updater.install(self.update, progress)
+                work, problem = updater.download(update, progress), None
             except (OSError, ValueError, zipfile.BadZipFile) as e:
-                self.root.after(0, self.update_failed, e)
-                return
-            print("Installing the update. The app reopens in a few seconds.")
-            self.root.after(800, self.on_close)
+                work, problem = None, e
+            self.root.after(0, self.update_downloaded, work, problem)
         threading.Thread(target=run, daemon=True).start()
+        self.show_update()
 
-    def update_failed(self, problem):
-        self.updating = False
-        self.update_chip.configure(text=f"  ⬆ Update to {self.update['version']}  ")
-        print(f"Couldn't update: {problem}")
-        messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also download it "
-                                         f"yourself from {updater.RELEASES_PAGE}")
+    def update_progress(self, fraction):
+        self.updates.progress(fraction)
+        self.show_update()
+
+    def update_downloaded(self, work, problem):
+        version = self.updates.update['version']
+        if problem:
+            asked = self.updates.download_failed()
+            self.show_update()
+            print(f"Couldn't download the update: {problem}")
+            if asked:  # a download the app started by itself fails quietly: the chip retries
+                messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also "
+                                                 f"download it yourself from {updater.RELEASES_PAGE}")
+            return
+        if self.updates.download_done(work, bot_running=bot.is_started()):
+            self.install_update()
+        else:
+            print(f"Version {version} is downloaded. Click \"Restart to update\" at the top to install it.")
+        self.show_update()
+
+    def install_update(self):
+        """Start the swap script and close; the new version opens by itself."""
+        try:
+            updater.apply(self.updates.work)
+        except (OSError, ValueError) as e:
+            self.updates.install_failed()
+            self.show_update()
+            print(f"Couldn't update: {e}")
+            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{e}\n\nYou can also download it "
+                                             f"yourself from {updater.RELEASES_PAGE}")
+            return
+        print("Installing the update. The app reopens in a few seconds.")
+        self.show_update()
+        self.root.after(800, self.on_close)
 
     def on_close(self):
         self.save_settings()
