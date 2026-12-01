@@ -108,14 +108,19 @@ class HistoryPages(unittest.TestCase):
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
 class SkillPage(unittest.TestCase):
-    def test_gridlines_cover_every_rating(self):
-        for low, high in ((-136, 412), (0, 1), (5, 5), (1200, 1290), (-40, -3)):
+    def test_gridlines_stay_inside_the_data(self):
+        # The chart's range is the data's (plus a little padding); round lines sit inside it.
+        for low, high in ((-136, 412), (0, 1), (5, 5), (1200, 1290), (-40, -3), (-647, -153), (0.2, 0.9)):
             ticks = app.nice_ticks(low, high)
-            self.assertLessEqual(ticks[0], low, (low, high))
-            self.assertGreaterEqual(ticks[-1], high, (low, high))
-            self.assertTrue(2 <= len(ticks) <= 7, ticks)
+            span = (low - 1, high + 1) if high <= low else (low, high)
+            self.assertTrue(all(span[0] <= t <= span[1] for t in ticks), (low, high, ticks))
+            self.assertTrue(2 <= len(ticks) <= 7, (low, high, ticks))
             steps = {round(b - a, 9) for a, b in zip(ticks, ticks[1:])}
             self.assertEqual(len(steps), 1, ticks)  # evenly spaced
+
+    def test_gridlines_for_a_real_mw4_history(self):
+        # Ratings from -620 to -180 (padded): lines every 100, not 0 to -800 every 200.
+        self.assertEqual(app.nice_ticks(-647, -153), [-600, -500, -400, -300, -200])
 
     def test_trend_in_words(self):
         self.assertEqual(app.skill_trend_text(None), "–")

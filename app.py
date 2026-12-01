@@ -6,6 +6,7 @@ the match history, the known screens and settings. Settings are remembered in
 settings.json.
 """
 import json
+import math
 import os
 import queue
 import sys
@@ -151,16 +152,18 @@ SKILL_AFK = '#d95926'      # matches the bot stood AFK in
 SKILL_BAND = '#1d2635'     # the usual range, a quiet blue-gray on CARD
 
 
-def nice_ticks(low, high, count=4):
-    """Round gridline values covering low..high (about `count` of them)."""
+def nice_ticks(low, high, count=5):
+    """Round, evenly spaced gridline values inside low..high (about `count` of them, at
+    least 2). The chart's range is the data's, so the lines never stretch it."""
     if high <= low:
-        high = low + 1
+        low, high = low - 1, high + 1
     raw = (high - low) / count
-    magnitude = 10 ** len(str(int(raw))) / 10 if raw >= 1 else 1
+    magnitude = 10 ** math.floor(math.log10(raw))
     step = next(m * magnitude for m in (1, 2, 2.5, 5, 10) if m * magnitude >= raw)
-    ticks = [(low // step) * step]  # at or below low
-    while ticks[-1] < high:          # up to the first one at or above high
-        ticks.append(ticks[-1] + step)
+    ticks, value = [], math.ceil(low / step) * step
+    while value <= high + step * 1e-9:
+        ticks.append(round(value, 9))
+        value += step
     return ticks
 
 
@@ -222,8 +225,9 @@ class SkillChart:
         low, high = min(values), max(values)
         if self.band:
             low, high = min(low, self.band[0]), max(high, self.band[1])
+        pad = max((high - low) * 0.06, 1)  # a little room above and below the data
+        low, high = low - pad, high + pad
         ticks = nice_ticks(low, high)
-        low, high = min(low, ticks[0]), max(high, ticks[-1])
         left, right, top, bottom = self.PAD_L, width - self.PAD_R, self.PAD_T, height - self.PAD_B
         span = len(self.series) - 1 or 1
 
