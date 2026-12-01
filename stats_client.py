@@ -156,12 +156,9 @@ def queued():
 
 
 def _player(player):
-    item = {'name': player['name'], 'team': player.get('team')}
-    stats = {key: int(value) for key, value in (player.get('stats') or {}).items()
-             if isinstance(value, int) and not isinstance(value, bool)}
-    if stats:
-        item['stats'] = stats
-    return item
+    # Only the name and team: player numbers aren't read from the scoreboard (the user's own
+    # come from their Activision data export). Matches saved by older versions may have them.
+    return {'name': player['name'], 'team': player.get('team')}
 
 
 def _team_scores(team_scores):
@@ -174,7 +171,7 @@ def _team_scores(team_scores):
 def enqueue(game, started_at, duration, result, players, team_scores=None, final_read=False, match_id=None):
     """Queue a finished match for the leaderboard. Does nothing unless sharing is on.
     match_id: the match as saved in afk.db by the bot (its scoreboard data is updated
-    there); without it the match is saved first. players: [{'name', 'team', 'stats'?}];
+    there); without it the match is saved first. players: [{'name', 'team'}];
     team_scores: (your team, the other team) from the final scoreboard; final_read:
     whether the final scoreboard was read."""
     players = [_player(p) for p in players]
@@ -342,6 +339,12 @@ def send_batch(identity):
     return 0
 
 
+def unreachable(status):
+    """Whether an HTTP status means the server can't be reached right now: no connection, a
+    gateway error, or Cloudflare's own errors (520-530, e.g. 530 while the server is off)."""
+    return status == 0 or status in (502, 503, 504) or 520 <= status <= 530
+
+
 def run():
     """Uploader thread: idles while sharing is off."""
     retry = RETRY_MIN
@@ -361,7 +364,7 @@ def run():
                 _set('error', "Your computer's clock is wrong, so the leaderboard rejects matches.")
                 delay = 600
             else:
-                _set('error', "Can't reach the leaderboard; trying again later." if e.status in (0, 502, 503, 504)
+                _set('error', "Can't reach the leaderboard; trying again later." if unreachable(e.status)
                      else f"Leaderboard error: {e.message or e.error or e.status}")
                 delay, retry = retry, min(retry * 2, RETRY_MAX)
         except (KeyError, TypeError, ValueError, OSError, local_db.sqlite3.Error) as e:
