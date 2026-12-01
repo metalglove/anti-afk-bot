@@ -45,8 +45,10 @@ have your data deleted, ask the maintainer.
 
 ## Updates
 
-When a new version is out, a blue **Update to ...** button appears at the top of the
-app. Click it and the app updates and restarts itself. Your settings and history are kept.
+When a new version is out, the app downloads it in the background when it starts (a blue
+button at the top shows the progress). Once it's downloaded, the button says **Restart to
+update to ...**: click it and the app updates and restarts itself. It never restarts on its
+own, and asks first if the bot is running. Your settings and history are kept.
 
 ## Something went wrong?
 

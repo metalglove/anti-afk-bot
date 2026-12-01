@@ -1,7 +1,9 @@
 """Updates the downloaded app (AntiAFK.exe) from GitHub Releases.
 
 check() asks GitHub for the latest release and returns it if it's newer than this
-version. install() downloads its ZIP, unpacks it, and starts a small script that waits
+version. download() fetches its ZIP and unpacks it in the temp folder (the app does that
+in the background as soon as it finds the update; UpdateFlow decides when). apply() then
+starts a small script that waits
 for the app to close, copies the new files over the app folder (keeping settings.json, and an older
 version's matches.csv so the new version can import it; the match history itself is in
 the AntiAFK folder under LOCALAPPDATA, outside the app folder) and starts the new version. Running from source (python app.py) has
@@ -10,6 +12,7 @@ no version, so it never offers updates.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,8 @@ ASSET_SUFFIX = '-windows.zip'
 EXE_NAME = 'AntiAFK.exe'
 KEEP_FILES = ('settings.json', 'matches.csv')  # the user's own files, never replaced
 TIMEOUT = 15
+DOWNLOAD_PREFIX = 'antiafk-update-'  # + version: the download's folder in the temp folder
+READY_FILE = 'ready.txt'             # written once a download is complete and unpacked
 
 # Run by cmd with: pid, new files folder, app folder, temp folder, exe name.
 # Arguments (not text in the script) so folder names with accents work.
@@ -150,15 +155,55 @@ def find_app_folder(root):
     return None
 
 
-def install(update, progress=None):
-    """Download and unpack the update, then start the script that swaps it in once this app
-    closes. The caller must close the app right after. Raises OSError/ValueError on failure.
-    progress(fraction) is called while downloading."""
+def download_dir(update):
+    """The temp folder an update is downloaded and unpacked into: one per version, so a finished
+    download is found again (also after the app restarts). The update script deletes it."""
+    return os.path.join(tempfile.gettempdir(), f"{DOWNLOAD_PREFIX}{update['version']}")
+
+
+def downloaded(update):
+    """The folder holding this update, completely downloaded and unpacked, or None."""
+    work = download_dir(update)
+    try:
+        with open(os.path.join(work, READY_FILE)) as f:
+            if f.read().strip() != update['url']:
+                return None
+    except OSError:
+        return None
+    return work if find_app_folder(os.path.join(work, 'new')) else None
+
+
+def remove_old_downloads(keep=None):
+    """Delete other versions' download folders (a version that was skipped, a download that
+    stopped halfway). Everything in them was copied already or is no longer wanted."""
+    root = tempfile.gettempdir()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(root, name)
+        if name.startswith(DOWNLOAD_PREFIX) and path != keep and os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def download(update, progress=None):
+    """Download and unpack the update into its temp folder, ready for apply(); returns that
+    folder. A download that finished before is reused. Raises OSError/ValueError (or
+    zipfile.BadZipFile) on failure. progress(fraction) is called while downloading."""
     target = app_dir()
     if not can_write(target):
         raise OSError(f"Can't write to {target}. Move the AntiAFK folder to your Desktop or "
                       f"Documents and start it from there.")
-    work = tempfile.mkdtemp(prefix='antiafk-update-')
+    work = downloaded(update)
+    if work:
+        if progress:
+            progress(1.0)
+        return work
+    work = download_dir(update)
+    remove_old_downloads(keep=work)
+    shutil.rmtree(work, ignore_errors=True)  # a download that didn't finish
+    os.makedirs(work, exist_ok=True)
     zip_path = os.path.join(work, 'update.zip')
     with _get(update['url'], accept='application/octet-stream') as response, open(zip_path, 'wb') as out:
         total = int(response.headers.get('Content-Length') or update.get('size') or 0)
@@ -179,6 +224,18 @@ def install(update, progress=None):
         path = os.path.join(source, name)
         if os.path.exists(path):
             os.remove(path)
+    with open(os.path.join(work, READY_FILE), 'w') as f:  # written last: the download is complete
+        f.write(update['url'])
+    return work
+
+
+def apply(work):
+    """Start the script that swaps the downloaded update (from download()) in once this app
+    closes. The caller must close the app right after. Raises OSError/ValueError on failure."""
+    target = app_dir()
+    source = find_app_folder(os.path.join(work, 'new'))
+    if source is None:
+        raise ValueError(f"The download doesn't contain {EXE_NAME}.")
     script = os.path.join(work, 'update.cmd')
     with open(script, 'w', newline='\r\n') as f:
         f.write(UPDATE_SCRIPT)
@@ -187,8 +244,134 @@ def install(update, progress=None):
                      creationflags=flags, close_fds=True, cwd=tempfile.gettempdir())
 
 
+def install(update, progress=None):
+    """Download the update (or reuse a finished download) and start the swap: download() and
+    apply() in one go. The caller must close the app right after."""
+    apply(download(update, progress))
+
+
 def script_command(script, *args):
     """The command line that runs the update script. cmd /c mangles a list of quoted paths
     (folders with spaces), so wrap them all in one more pair of quotes and use /s."""
     quoted = ' '.join(f'"{arg}"' for arg in (script, *args))
     return f'cmd /d /s /c "{quoted}"'
+
+
+# Where an update is (UpdateFlow.state).
+NONE = 'none'                # no newer version known
+AVAILABLE = 'available'      # a newer version, not downloaded (yet, or the download failed)
+DOWNLOADING = 'downloading'
+READY = 'ready'              # downloaded: waiting for a click on "Restart to update"
+INSTALLING = 'installing'    # the swap script started; the app closes
+
+
+class UpdateFlow:
+    """What the update chip shows and when to download or install, without any window code
+    (so it can be tested). A found update downloads by itself in the app (never when running
+    from source); it's only installed after a click, and never while the bot runs unasked.
+
+    none -> available -> downloading -> ready -> installing
+                  ^-- download failed --'
+    """
+
+    def __init__(self, auto_download):
+        self.auto_download = auto_download
+        self.update = None              # the newer release, from check()
+        self.state = NONE
+        self.fraction = None            # how far the download is, 0..1, if known
+        self.work = None                # the finished download's folder
+        self.install_when_ready = False  # the user asked to update before the download finished
+
+    def found(self, update):
+        """check() returned this (None: nothing newer). Returns True if it's news."""
+        if (update is None or self.state in (DOWNLOADING, INSTALLING)
+                or (self.update and self.update['version'] == update['version'])):
+            return False  # nothing new, or busy with a download: one at a time
+        self.update, self.state, self.fraction, self.work = update, AVAILABLE, None, None
+        self.install_when_ready = False
+        return True
+
+    def should_download(self):
+        """True when the app should start downloading on its own right now."""
+        return self.auto_download and self.state == AVAILABLE
+
+    def start_download(self):
+        """Mark the download as started. False if there's nothing to download or it's
+        already downloading or downloaded (never twice)."""
+        if self.state != AVAILABLE:
+            return False
+        self.state, self.fraction = DOWNLOADING, None
+        return True
+
+    def progress(self, fraction):
+        if self.state == DOWNLOADING:
+            self.fraction = fraction
+
+    def download_done(self, work, bot_running):
+        """The download finished into `work`. Returns True if the app should install now: only
+        when the user already asked to update and the bot isn't running."""
+        if self.state != DOWNLOADING:
+            return False
+        self.work, self.fraction = work, None
+        if self.install_when_ready and not bot_running:
+            self.state = INSTALLING
+            return True
+        self.state, self.install_when_ready = READY, False
+        return False
+
+    def download_failed(self):
+        """Back to "Update to ..." so a click retries. Returns True if the user had asked to
+        update (then the app says what went wrong; a download it started itself stays quiet)."""
+        asked = self.install_when_ready
+        if self.state == DOWNLOADING:
+            self.state, self.fraction, self.install_when_ready = AVAILABLE, None, False
+        return asked
+
+    def can_update(self):
+        """True while a click can start updating (not before a version is found or once installing)."""
+        return self.state in (AVAILABLE, DOWNLOADING, READY)
+
+    def needs_confirmation(self, bot_running):
+        """Clicking the chip asks first only when updating would stop a running bot."""
+        return bot_running and self.can_update()
+
+    def request_install(self):
+        """The user asked to update (clicked the chip, or said yes after "Check for updates").
+        Returns 'install' (downloaded: install now), 'download' (start the download; it
+        installs when done), or None (already downloading and installs when done, or nothing
+        to install)."""
+        if self.state == READY:
+            self.state = INSTALLING
+            return 'install'
+        if self.state in (AVAILABLE, DOWNLOADING):
+            self.install_when_ready = True
+            return 'download' if self.state == AVAILABLE else None
+        return None
+
+    def install_failed(self):
+        """The swap script couldn't start: back to "Restart to update" (or "Update to")."""
+        if self.state == INSTALLING:
+            self.state = READY if self.work else AVAILABLE
+        self.install_when_ready = False
+
+    def chip_text(self):
+        """The header chip's text; empty hides it."""
+        version = self.update['version'] if self.update else ''
+        if self.state == AVAILABLE:
+            return f"⬆ Update to {version}"
+        if self.state == DOWNLOADING:
+            done = f" {self.fraction:.0%}" if self.fraction is not None else ''
+            return f"Downloading {version}…{done}"
+        if self.state == READY:
+            return f"⬆ Restart to update to {version}"
+        if self.state == INSTALLING:
+            return f"Updating to {version}…"
+        return ''
+
+    def status_text(self):
+        """The line next to "Check for updates" in Settings; empty leaves it as it is."""
+        version = self.update['version'] if self.update else ''
+        return {AVAILABLE: f"Version {version} is available",
+                DOWNLOADING: f"Downloading version {version}…",
+                READY: f"Version {version} is ready: restart to update",
+                INSTALLING: f"Updating to version {version}…"}.get(self.state, '')
