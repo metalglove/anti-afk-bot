@@ -7,8 +7,9 @@ It then matches those rows to every match the bot recorded on this computer, and
 sharing is on, sends only the skill of the matches the leaderboard already has. The
 export file itself never leaves the computer.
 
-summary() turns a game's skill history into a suggestion: play normally while the rating
-is low, stand AFK again once it is high, and otherwise keep doing what you were doing.
+summary() turns a game's skill history into a suggestion. Matchmaking goes by about your
+last AVERAGE_MATCHES matches, so it looks at their average: play normally while it is low,
+stand AFK again once it is high, and otherwise keep doing what you were doing.
 """
 import datetime as dt
 import io
@@ -39,9 +40,12 @@ TIME_FORMAT = '%Y-%m-%d %H:%M:%S'  # UTC
 # A recorded match's start (the first moment the bot was PLAYING) comes 10-60 s after the
 # match really started, so the export row may start up to this much earlier or later.
 MATCH_BEFORE, MATCH_AFTER = 180, 60
-# Matches imported from matches.csv only know the minute they started (local time).
-MINUTE_WINDOW = 90
-TREND_MATCHES = 20
+# Matches imported from matches.csv only know the minute they started (local time), so the
+# real start is up to 60 s after it: the same window, 60 s wider at the end. Checked against
+# a real export (2026-12-01): export start minus the minute was -20..+38 s for 90% of 191
+# matches, and a late bot start (-110 s) only fits with this window.
+MINUTE_BEFORE, MINUTE_AFTER = MATCH_BEFORE, MATCH_AFTER + 60
+AVERAGE_MATCHES = 50  # matchmaking goes by about this many of your last matches
 SERIES_MATCHES = 200
 BAND_DAYS = 90
 BAND_PERCENTILES = (25, 50)
@@ -201,8 +205,8 @@ def load_export(path):
 def match_lobbies(rows, lobbies):
     """Pair local matches ("lobbies": {'id', 'started_at', 'precise'?}) with export rows of
     their game: {match id: row index}. A row counts when it starts between MATCH_BEFORE s
-    before and MATCH_AFTER s after the match, or within MINUTE_WINDOW s of the minute for
-    matches imported from matches.csv; the closest pairs win and every row is used once."""
+    before and MATCH_AFTER s after the match (MINUTE_BEFORE / MINUTE_AFTER around the minute
+    for matches imported from matches.csv); the closest pairs win and every row is used once."""
     pairs = []
     for lobby in lobbies:
         try:
@@ -212,7 +216,7 @@ def match_lobbies(rows, lobbies):
         if lobby.get('precise', True):
             low, high = started - MATCH_BEFORE, started + MATCH_AFTER
         else:
-            low, high = started - MINUTE_WINDOW, started + MINUTE_WINDOW
+            low, high = started - MINUTE_BEFORE, started + MINUTE_AFTER
         for i, row in enumerate(rows):
             if low <= row['start'] <= high:
                 pairs.append((abs(row['start'] - started), lobby['id'], i))
@@ -295,25 +299,44 @@ def _slope(values):
     return sum((x - mean_x) * (y - mean_y) for x, y in enumerate(values)) / var
 
 
+def rolling_averages(values, window=AVERAGE_MATCHES):
+    """For each value, the average of it and the ones before it, `window` at most."""
+    averages, total = [], 0.0
+    for i, value in enumerate(values):
+        total += value
+        if i >= window:
+            total -= values[i - window]
+        averages.append(total / min(i + 1, window))
+    return averages
+
+
 def summary(game_id, low=None, high=None):
-    """The game's skill history and what to do next: 'play' (the rating is low: play
-    normally), 'afk' (it's high: stand AFK again) or 'keep' (carry on). The band defaults
-    to the 25th and 50th percentile of the last 90 days of data."""
+    """The game's skill history and what to do next, judged by the average rating of the
+    last AVERAGE_MATCHES matches: 'play' (it's low: play normally), 'afk' (it's high: stand
+    AFK again) or 'keep' (carry on). The band defaults to the 25th and 50th percentile of
+    that average over the last 90 days. 'series' is the last SERIES_MATCHES matches as
+    (start, rating, the bot stood AFK in it), with each one's running average in 'averages'."""
     rows = local_db.skill_rows(game_id)
     if not rows:
-        return {'latest': None, 'latest_at': None, 'trend': None, 'band': None,
-                'recommendation': None, 'series': []}
+        return {'latest': None, 'latest_at': None, 'average': None, 'trend': None, 'band': None,
+                'recommendation': None, 'series': [], 'averages': [], 'matches': 0, 'afk_matches': 0}
     latest = rows[-1]
-    recent = [r['skill'] for r in rows if r['start'] >= latest['start'] - BAND_DAYS * 86400]
+    skills = [r['skill'] for r in rows]
+    averages = rolling_averages(skills)
+    since = latest['start'] - BAND_DAYS * 86400
+    recent = [a for a, r in zip(averages, rows) if r['start'] >= since]
     band_low = low if low is not None else _percentile(recent, BAND_PERCENTILES[0])
     band_high = high if high is not None else _percentile(recent, BAND_PERCENTILES[1])
-    if latest['skill'] <= band_low:
+    average = averages[-1]
+    if average <= band_low:
         recommendation = 'play'
-    elif latest['skill'] >= band_high:
+    elif average >= band_high:
         recommendation = 'afk'
     else:
         recommendation = 'keep'
-    return {'latest': latest['skill'], 'latest_at': latest['start'],
-            'trend': _slope([r['skill'] for r in rows[-TREND_MATCHES:]]),
+    return {'latest': latest['skill'], 'latest_at': latest['start'], 'average': average,
+            'trend': _slope(skills[-AVERAGE_MATCHES:]),
             'band': (band_low, band_high), 'recommendation': recommendation,
-            'series': [(r['start'], r['skill'], r['match_id'] is not None) for r in rows[-SERIES_MATCHES:]]}
+            'series': [(r['start'], r['skill'], r['match_id'] is not None) for r in rows[-SERIES_MATCHES:]],
+            'averages': averages[-SERIES_MATCHES:],
+            'matches': len(rows), 'afk_matches': sum(r['match_id'] is not None for r in rows)}
