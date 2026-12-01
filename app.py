@@ -3,13 +3,15 @@
 Start it with `python app.py`, or AntiAFK.exe in the downloaded app. The engine is
 anti_afk.py; this is the window with the live state, a state diagram, session stats,
 the match history, the known screens and settings. Settings are remembered in
-settings.json.
+settings.json next to the app; whether to share with the leaderboard is kept in afk.db
+(local_db.py) too, so turning it off survives a broken settings.json or a new app folder.
 """
 import json
 import math
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -25,6 +27,7 @@ import customtkinter as ctk
 
 import anti_afk as bot
 import skill_import
+import local_db
 import stats_client
 import updater
 
@@ -34,15 +37,21 @@ DEFAULTS = {'game': '', 'delay': 5,
             'read_interval': bot.READ_INTERVAL,
             'share_stats': True,            # sharing is opt-out
             'share_notice_shown': False}    # the one-time "what's shared" notice
+SHARING_KEYS = ('share_stats', 'share_notice_shown')  # also kept in afk.db's meta table
 SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
                 "\u2022 the game, when each match started, how long it took and the result\n"
-                "\u2022 the player names and teams on the match scoreboard (the bot opens it "
-                "with TAB for a moment)\n"
+                "\u2022 the player names and teams on the match scoreboard, yours included (the bot "
+                "opens it with TAB for a moment)\n"
                 "\u2022 each AFK session: when you pressed Start and Stop, matches and kicks\n"
                 "\u2022 matches you played before (and while sharing was off), sent in batches too\n"
+                "\u2022 while the app is open, a heartbeat every 30 seconds with what the bot is doing "
+                "(its state, the game, when the current match and session started, matches this "
+                "session) and the app version\n"
                 "\u2022 if you import your Activision data export: only the skill rating of the "
                 "matches the leaderboard already has (the export stays on this computer)\n\n"
-                "On the leaderboard you show up under a random name, not your in-game name.\n\n"
+                "On the public leaderboard you show up under a random name. The names on the "
+                "scoreboard, yours included, are sent to the leaderboard server, where only its "
+                "maintainer can see them.\n\n"
                 "You can turn this off any time in Settings \u2192 Share with the leaderboard.")
 
 # Colors (dark theme).
@@ -108,17 +117,103 @@ def history_page(rows, page, size=HISTORY_PAGE_SIZE):
     return shown, page, pages, first, first + len(shown) - 1 if shown else 0
 
 
-def load_settings():
+def read_settings_file(path=None):
+    """What settings.json holds, as saved: {} when it's missing or broken."""
     try:
-        with open(SETTINGS_FILE) as f:
-            settings = {**DEFAULTS, **json.load(f)}
+        with open(path or SETTINGS_FILE) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def load_settings(saved=None):
+    """The settings from settings.json (or `saved`, what read_settings_file() returned),
+    with DEFAULTS for what's missing. The sharing choice comes from load_sharing()."""
+    saved = read_settings_file() if saved is None else saved
+    try:
+        settings = {**DEFAULTS, **saved}
         game = (settings['game'] or '').strip()
         if 'game_mode' not in settings and game.lower() == bot.DEFAULT_GAME:
             game = ''
         settings['game'] = bot.game_from_title(game) or game
         return settings
-    except (OSError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return dict(DEFAULTS)
+
+
+def write_settings(data, path=None):
+    """Save settings.json atomically: a temporary file in the same folder, then os.replace, so a
+    crash or a full disk mid-save leaves the old file rather than half a new one. Raises OSError
+    (or TypeError for data JSON can't hold) with the old file untouched."""
+    path = path or SETTINGS_FILE
+    folder = os.path.dirname(os.path.abspath(path))
+    handle, temp = tempfile.mkstemp(prefix='.settings-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(handle, 'w') as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
+def load_sharing(saved, get=None, put=None):
+    """Whether sharing is on and whether the sharing notice was shown, as {key: bool}.
+
+    Kept in afk.db's meta table (%LOCALAPPDATA%\\AntiAFK in the downloaded app), which outlives
+    the app folder: a user who turned sharing off stays off after a broken settings.json or a
+    fresh unzip. A choice only settings.json has (saved by an older version) is copied into
+    the meta table once; with neither, DEFAULTS apply (sharing is opt-out). `saved` is what
+    read_settings_file() returned; get/put default to local_db's meta functions."""
+    get = get or local_db.get_meta
+    sharing = {}
+    for key in SHARING_KEYS:
+        try:
+            stored = get(key)
+        except (local_db.sqlite3.Error, OSError) as e:
+            print(f"Couldn't read the sharing choice from the local database: {e}")
+            stored = None
+        if stored is not None:
+            sharing[key] = bool(stored)
+        elif key in saved:
+            sharing[key] = bool(saved[key])
+            save_sharing(key, sharing[key], put)  # once: from now on the meta table has it
+        else:
+            sharing[key] = bool(DEFAULTS[key])
+    return sharing
+
+
+def save_sharing(key, value, put=None):
+    """Remember a sharing choice in afk.db's meta table. Returns whether that worked."""
+    try:
+        (put or local_db.set_meta)(key, int(bool(value)))
+        return True
+    except (local_db.sqlite3.Error, OSError) as e:
+        print(f"Couldn't save the sharing choice in the local database: {e}")
+        return False
+
+
+def start_sharing(notice_due, show_notice, start, after, delay=800):
+    """Start the leaderboard client (registration, uploads, heartbeat): right away, or, when the
+    sharing notice is due, only after the user closed it. notice_due() says whether it is due
+    (asked again when it's time to show it), show_notice() shows it and returns once it's
+    closed, after(ms, callback) schedules on the window's loop. If showing the notice fails,
+    nothing starts this time and the notice stays due."""
+    if not notice_due():
+        start()
+        return
+
+    def notice_then_start():
+        if notice_due():  # sharing may have been turned off meanwhile
+            show_notice()
+        start()
+    after(delay, notice_then_start)
 
 
 def card(parent, **kw):
@@ -528,7 +623,8 @@ class App:
         except OSError as e:
             print(f"Couldn't update match history: {e}")
 
-        settings = load_settings()
+        saved = read_settings_file()
+        settings = {**load_settings(saved), **load_sharing(saved)}
         self.game = tk.StringVar(value=settings['game'])
         self.delay = tk.StringVar(value=str(settings['delay']))
         self.read_interval = tk.StringVar(value=f"{settings['read_interval']:g}")
@@ -539,7 +635,7 @@ class App:
         self.share_notice_shown = bool(settings['share_notice_shown'])
         stats_client.set_enabled(self.share_stats.get())
         stats_client.set_presence(bot.presence)  # heartbeats: who is AFKing right now
-        stats_client.start()
+        self.sharing_started = False  # stats_client.start() runs in start_sharing(), below
 
         root.title("Anti-AFK")
         root.geometry('1180x780')
@@ -555,8 +651,10 @@ class App:
         self.updates = updater.UpdateFlow(auto_download=updater.is_app_build())
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
-        if share_notice_due(settings, self.share_stats.get()):
-            self.root.after(800, self.show_share_notice)
+        # Nothing goes to the leaderboard before the user has closed the notice, if it's due.
+        start_sharing(lambda: share_notice_due({'share_notice_shown': self.share_notice_shown},
+                                               self.share_stats.get()),
+                      self.show_share_notice, self.start_sharing_client, self.root.after)
         self.poll()
 
     # -- layout ----------------------------------------------------------------
@@ -1096,14 +1194,22 @@ class App:
     def share_toggled(self):
         on = self.share_stats.get()
         stats_client.set_enabled(on)  # off stops queuing and uploading right away
+        save_sharing('share_stats', on)  # in afk.db: survives a new app folder
         self.save_settings()
         print("Sharing with the leaderboard is on." if on else "Sharing with the leaderboard is off.")
 
     def show_share_notice(self):
-        """Tell the user once what is shared, since sharing is on by default."""
-        self.share_notice_shown = True
-        self.save_settings()
+        """Tell the user once what is shared, since sharing is on by default. Returns once
+        they closed it; only then does it count as shown."""
         messagebox.showinfo("Share with the leaderboard", SHARE_NOTICE)
+        self.share_notice_shown = True
+        save_sharing('share_notice_shown', True)
+        self.save_settings()
+
+    def start_sharing_client(self):
+        if not self.sharing_started:
+            self.sharing_started = True
+            stats_client.start()
 
     # -- actions -----------------------------------------------------------------
     @staticmethod
@@ -1118,11 +1224,11 @@ class App:
         data = {'game': game, 'game_mode': 'manual' if game else 'automatic',
                 'delay': max(0, self.number(self.delay, 5, int)),
                 'read_interval': max(0.5, self.number(self.read_interval, 3.0)),
+                # A copy of the choice in afk.db (load_sharing), which wins when both have it.
                 'share_stats': bool(self.share_stats.get()),
                 'share_notice_shown': bool(getattr(self, 'share_notice_shown', False))}
         try:
-            with open(SETTINGS_FILE, 'w') as f:
-                json.dump(data, f, indent=2)
+            write_settings(data)
         except OSError:
             pass
         return data
@@ -1408,7 +1514,8 @@ class App:
     def on_close(self):
         self.save_settings()
         bot.stop()
-        stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
+        if getattr(self, 'sharing_started', False):
+            stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
         self.hotkeys.stop()
         self.root.destroy()
 

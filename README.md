@@ -33,15 +33,21 @@ In the game, **F8** pauses or resumes the bot and **F9** stops it.
 ## Leaderboard
 
 The app shares the matches it plays with the public leaderboard at
-[reverseboost.me](https://reverseboost.me). You show up under a random name, never your
-gamertag. It sends each match's result and length, and the names and teams on its
-scoreboard (the bot opens the scoreboard with **Tab** for a moment), and each AFK
-session (Start to Stop). Matches you played before are sent too. If you import your
-Activision data export, only the skill rating of matches the leaderboard already has is
-sent; the export itself stays on your computer.
+[reverseboost.me](https://reverseboost.me). It sends each match's game, start, length and
+result, the names and teams on its scoreboard (the bot opens the scoreboard with **Tab**
+for a moment), and each AFK session (Start to Stop). Matches you played before are sent
+too. While the app is open, it also tells the server every 30 seconds what the bot is
+doing (its state, the game, when the current match and session started, and the matches
+this session) and the app version. If you import your Activision data export, only the
+skill rating of matches the leaderboard already has is sent; the export itself stays on
+your computer.
 
-Sharing is on by default. Turn it off in **Settings → Share with the leaderboard**. To
-have your data deleted, ask the maintainer.
+On the public leaderboard you show up under a random name. The names on the scoreboard,
+yours included, are sent to the leaderboard server, where only its maintainer can see them.
+
+Sharing is on by default. Turn it off in **Settings → Share with the leaderboard**. It
+stays off when you update the app or unzip a new copy. To have your data deleted, ask the
+maintainer.
 
 ## Updates
 
