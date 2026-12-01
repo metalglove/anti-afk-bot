@@ -1052,8 +1052,10 @@ def ocr_region(image, box, header_height):
 def column_rows(items, table, size, config, screen_rules=None):
     """The names in one name column with their rows' y, top to bottom: [(name, y)].
     items: [(text, (x, y))] read from the column; the table ends at the first bigger gap
-    between rows. OCR can split a widely spaced name ('[ABC]D O O M') into pieces on one
-    line: when no piece is a name on its own, the pieces put together are tried."""
+    between rows. The column holds only names, so a line is one name, but OCR can split a
+    widely spaced name ('[ABC]D O O M') into pieces: they're put together left to right,
+    without the pieces at either end that have no letter (an icon read as '4)'). Only when
+    that isn't a name are the pieces tried one by one."""
     height = size[1]
     ignore = roster_ignore(config, screen_rules)
     same_line = 0.5 * table['header_height']
@@ -1070,9 +1072,16 @@ def column_rows(items, table, size, config, screen_rules=None):
             break  # the table ended (the player card and stats are further down)
         last = y
         pieces = [' '.join(text.split()) for text, _, _ in sorted(line, key=lambda item: item[1])]
-        names = [piece for piece in pieces if looks_like_name(piece, ignore)]
-        if not names and len(pieces) > 1 and looks_like_name(' '.join(pieces), ignore):
-            names = [' '.join(pieces)]
+        start, end = 0, len(pieces)
+        while start < end and not any(ch.isalpha() for ch in pieces[start]):
+            start += 1
+        while end > start and not any(ch.isalpha() for ch in pieces[end - 1]):
+            end -= 1
+        joined = ' '.join(piece for piece in pieces[start:end] if piece)
+        if joined and looks_like_name(joined, ignore):
+            names = [joined]
+        else:
+            names = [piece for piece in pieces if looks_like_name(piece, ignore)]
         rows += [(name, y) for name in names]
     return rows
 
