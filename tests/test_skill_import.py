@@ -202,6 +202,12 @@ class Import(TempDir):
             skill_import.import_export(self.write('report.html', EXPORT))  # nothing new is still an import
         self.assertEqual(skill_import.last_import(), 1800700000.0)
 
+    def test_an_export_imported_before_times_were_recorded_counts_from_its_newest_match(self):
+        local_db.add_skill_rows('cod.exe', skill_import.load_export(self.write('report.html', EXPORT))['cod.exe'])
+        newest = local_db.skill_rows('cod.exe')[-1]['start']
+        self.assertIsNone(local_db.skill_imported_at())  # as an older version left it
+        self.assertEqual(skill_import.last_import(), newest)
+
     def test_an_unreadable_export_records_nothing(self):
         with self.assertRaises(ValueError):
             skill_import.import_export(self.write('other.html', '<html><body><p>Nothing here</p></body></html>'))

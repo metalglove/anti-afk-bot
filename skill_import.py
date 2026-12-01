@@ -285,8 +285,14 @@ def games():
 
 
 def last_import():
-    """When an export was last imported (unix seconds), or None."""
-    return local_db.skill_imported_at()
+    """When an export was last imported (unix seconds), or None if there's none. Exports
+    imported before this was recorded count from their newest match: the export was made
+    after it, so it's at least that old."""
+    recorded = local_db.skill_imported_at()
+    if recorded is not None:
+        return recorded
+    newest = [rows[-1]['start'] for rows in (local_db.skill_rows(game) for game in local_db.skill_games()) if rows]
+    return max(newest) if newest else None
 
 
 def _percentile(values, p):
