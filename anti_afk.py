@@ -772,6 +772,27 @@ UNKNOWN_MENU_REMINDER = 300  # seconds in an unknown menu before suggesting a ru
 
 stats = {'started': None, 'clicks': 0, 'matches': 0, 'kicks': 0, 'playing': 0.0,
          'match_time': 0.0, 'last_match': None}
+# The AFK session (Start to Stop) as saved in afk.db; not in test runs.
+session = {'id': None}
+
+
+def save_session(close=False):
+    """Save how the session is going (after every match), or close it (on stop) and queue
+    it for the leaderboard."""
+    session_id = session['id']
+    if session_id is None:
+        return
+    fields = {'ended_at': time.time(), 'matches': stats['matches'], 'match_time_s': stats['match_time'],
+              'kicks': stats['kicks']}
+    if active_game:
+        fields['game'] = active_game
+    try:
+        local_db.update_session(session_id, close=close, **fields)
+    except local_db.sqlite3.Error as e:
+        print(f"   Couldn't save the session: {e}")
+    if close:
+        session['id'] = None
+        stats_client.queue_sessions()
 
 # Match timing: a match starts at the first PLAYING after the previous one ended
 # and ends at VICTORY / DEFEAT, a kick, or the main menu. Finished matches are saved
@@ -882,6 +903,7 @@ def end_match(result, screen=None):
         when = 'now' if screen.get('name') in read_on else 'on ' + ' or '.join(read_on)
         print(f"   Test: would press {str(config['key']).upper()} {when} to read the final scoreboard.")
     stats['last_match'] = (result, duration)
+    save_session()
 
 
 # Scoreboard: who is in the match, for the leaderboard (stats_client) when the user
@@ -2084,6 +2106,12 @@ def start(game='', delay=5, dry_run=False):
     match['start'] = None
     match['over_at'] = None
     match.update(players=None, scoreboard=None, scoreboard_at=0.0, tries=0)
+    session['id'] = None
+    if not dry_run:
+        try:
+            session['id'] = local_db.start_session(time.time())
+        except local_db.sqlite3.Error as e:
+            print(f"   Couldn't save the session: {e}")
     tasks = [] if dry_run else list(HUMAN_MODE)
 
     game = game.strip()
@@ -2127,6 +2155,7 @@ def stop():
     inputs.release_all()
     end_match('stopped')  # count the time of a match that was still going
     flush_pending()  # a finished match still waiting for its final scoreboard goes out as is
+    save_session(close=True)
     if current_state()[0] != STOPPED:
         enter_state(STOPPED)
         print("Stopped; all keys released.")

@@ -15,7 +15,7 @@ import webbrowser
 import zipfile
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 if sys.stdout is None:  # AntiAFK.exe has no console: give print() somewhere to go until the log takes over
     sys.stdout = sys.stderr = open(os.devnull, 'w')
@@ -23,6 +23,7 @@ if sys.stdout is None:  # AntiAFK.exe has no console: give print() somewhere to 
 import customtkinter as ctk
 
 import anti_afk as bot
+import skill_import
 import stats_client
 import updater
 
@@ -34,9 +35,12 @@ DEFAULTS = {'game': '', 'delay': 5,
             'share_notice_shown': False}    # the one-time "what's shared" notice
 SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
                 "\u2022 the game, when each match started, how long it took and the result\n"
-                "\u2022 the player names, teams and stats on the match scoreboard (the bot opens it "
+                "\u2022 the player names and teams on the match scoreboard (the bot opens it "
                 "with TAB for a moment)\n"
-                "\u2022 matches you played before (and while sharing was off), sent in batches too\n\n"
+                "\u2022 each AFK session: when you pressed Start and Stop, matches and kicks\n"
+                "\u2022 matches you played before (and while sharing was off), sent in batches too\n"
+                "\u2022 if you import your Activision data export: only the skill rating of the "
+                "matches the leaderboard already has (the export stays on this computer)\n\n"
                 "On the leaderboard you show up under a random name, not your in-game name.\n\n"
                 "You can turn this off any time in Settings \u2192 Share with the leaderboard.")
 
@@ -129,6 +133,159 @@ def heading(parent, text):
 def chip(parent, text, color, text_color=TEXT):
     return ctk.CTkLabel(parent, text=f"  {text}  ", fg_color=color, corner_radius=8,
                         text_color=text_color, font=ctk.CTkFont(FONT, 11, 'bold'), height=24)
+
+
+# -- skill rating -------------------------------------------------------------
+
+SKILL_ADVICE = {  # summary()['recommendation'] -> chip text, color, explanation
+    'play': ("Play normally", GOOD, "Your average over the last 50 matches is in the low part of your usual "
+                                    "range, so lobbies should be easier. Play these matches yourself."),
+    'afk': ("Stand AFK", ACCENT, "Your average over the last 50 matches is in the high part of your usual "
+                                 "range. Let the bot stand AFK to bring it down."),
+    'keep': ("Keep going", NEUTRAL_HOVER, "Your average over the last 50 matches is between the low and high "
+                                          "part of your usual range. Carry on with what you're doing."),
+}
+SKILL_LINE = ACCENT        # the 50-match average (validated with the AFK dots on CARD: dataviz check, dark mode)
+SKILL_MATCH = '#4b5563'    # each match's own rating: quiet, behind the average
+SKILL_AFK = '#d95926'      # matches the bot stood AFK in
+SKILL_BAND = '#1d2635'     # the usual range, a quiet blue-gray on CARD
+
+
+def nice_ticks(low, high, count=4):
+    """Round gridline values covering low..high (about `count` of them)."""
+    if high <= low:
+        high = low + 1
+    raw = (high - low) / count
+    magnitude = 10 ** len(str(int(raw))) / 10 if raw >= 1 else 1
+    step = next(m * magnitude for m in (1, 2, 2.5, 5, 10) if m * magnitude >= raw)
+    ticks = [(low // step) * step]  # at or below low
+    while ticks[-1] < high:          # up to the first one at or above high
+        ticks.append(ticks[-1] + step)
+    return ticks
+
+
+def skill_import_message(report):
+    """What an import did, in a few lines for the Skill rating page."""
+    lines = []
+    for game, info in report['games'].items():
+        name = bot.GAME_NAMES.get(game, game)
+        new = f"{info['new']} new" if info['new'] else "nothing new"
+        lines.append(f"{name}: {info['matches']} matches in the export ({new}); "
+                     f"{info['matched_lobbies']} are matches the bot stood AFK in.")
+    if report['sent']:
+        lines.append(f"Sent the skill rating of {report['sent']} match{'es' if report['sent'] != 1 else ''} "
+                     "to the leaderboard.")
+    if report['send_error']:
+        lines.append(report['send_error'])
+    return "\n".join(lines) or "The export has no multiplayer matches."
+
+
+def skill_trend_text(trend):
+    """The slope over the last matches, as words."""
+    if trend is None:
+        return "–"
+    if abs(trend) < 0.5:
+        return "Steady"
+    return f"{'Rising' if trend > 0 else 'Falling'} {abs(trend):.0f} a match"
+
+
+class SkillChart:
+    """A game's last matches: each match's rating as a quiet line, the average of the last
+    50 as the main line, the usual range as a band and the matches the bot stood AFK in as
+    dots. Hover shows a match."""
+
+    PAD_L, PAD_R, PAD_T, PAD_B = 52, 16, 34, 30
+
+    def __init__(self, parent):
+        self.canvas = tk.Canvas(parent, bg=CARD, highlightthickness=0, height=280)
+        self.canvas.bind('<Configure>', lambda e: self.draw())
+        self.canvas.bind('<Motion>', self.hover)
+        self.canvas.bind('<Leave>', lambda e: self.canvas.delete('hover'))
+        self.series, self.averages, self.band = [], [], None
+        self.points = []
+
+    def show(self, series, averages, band):
+        self.series, self.averages, self.band = list(series), list(averages), band
+        self.draw()
+
+    def draw(self):
+        c = self.canvas
+        c.delete('all')
+        width, height = max(c.winfo_width(), 300), max(c.winfo_height(), 160)
+        font = tkfont.Font(family=FONT, size=-12)
+        if not self.series:
+            c.create_text(width / 2, height / 2, fill=MUTED, font=tkfont.Font(family=FONT, size=-14),
+                          text="Import your Activision data export to see your skill rating here.")
+            self.points = []
+            return
+        values = [skill for _, skill, _ in self.series] + self.averages
+        low, high = min(values), max(values)
+        if self.band:
+            low, high = min(low, self.band[0]), max(high, self.band[1])
+        ticks = nice_ticks(low, high)
+        low, high = min(low, ticks[0]), max(high, ticks[-1])
+        left, right, top, bottom = self.PAD_L, width - self.PAD_R, self.PAD_T, height - self.PAD_B
+        span = len(self.series) - 1 or 1
+
+        def x(i):
+            return left + (right - left) * i / span
+
+        def y(value):
+            return bottom - (bottom - top) * (value - low) / ((high - low) or 1)
+
+        if self.band:
+            c.create_rectangle(left, y(self.band[1]), right, y(self.band[0]), fill=SKILL_BAND, width=0)
+        for tick in ticks:  # recessive gridlines with their values
+            c.create_line(left, y(tick), right, y(tick), fill=CARD_BORDER)
+            c.create_text(left - 8, y(tick), text=f"{tick:g}", anchor='e', fill=MUTED, font=font)
+        for i in sorted({0, span // 2, span}):
+            c.create_text(x(i), bottom + 15, fill=MUTED, font=font,
+                          text=time.strftime('%d %b', time.localtime(self.series[i][0])),
+                          anchor='w' if i == 0 else 'e' if i == span else 'center')
+        self.points = [(x(i), y(skill)) for i, (_, skill, _) in enumerate(self.series)]
+        if len(self.points) > 1:
+            c.create_line(*[v for p in self.points for v in p], fill=SKILL_MATCH, width=1.5, joinstyle='round')
+            average = [v for i, a in enumerate(self.averages) for v in (x(i), y(a))]
+            if len(average) >= 4:
+                c.create_line(*average, fill=SKILL_LINE, width=2, joinstyle='round')
+        for (px, py), (_, _, afk) in zip(self.points, self.series):
+            if afk:  # 8 px dot with a ring of the card color, so close dots stay apart
+                c.create_oval(px - 4, py - 4, px + 4, py + 4, fill=SKILL_AFK, outline=CARD, width=2)
+
+        # Legend, top left.
+        lx, ly = left, 12
+        for color, width, label in ((SKILL_LINE, 2, "Average of the last 50"), (SKILL_MATCH, 1.5, "Each match")):
+            c.create_line(lx, ly, lx + 18, ly, fill=color, width=width)
+            c.create_text(lx + 24, ly, text=label, anchor='w', fill=TEXT, font=font)
+            lx += 30 + font.measure(label) + 14
+        c.create_oval(lx, ly - 4, lx + 8, ly + 4, fill=SKILL_AFK, outline=CARD, width=2)
+        c.create_text(lx + 14, ly, text="Match the bot stood AFK in", anchor='w', fill=TEXT, font=font)
+        lx += 20 + font.measure("Match the bot stood AFK in") + 14
+        if self.band:
+            c.create_rectangle(lx, ly - 6, lx + 18, ly + 6, fill=SKILL_BAND, outline=CARD_BORDER)
+            c.create_text(lx + 24, ly, text="Usual range (last 90 days)", anchor='w', fill=TEXT, font=font)
+
+    def hover(self, event):
+        c = self.canvas
+        c.delete('hover')
+        if not self.points:
+            return
+        i = min(range(len(self.points)), key=lambda k: abs(self.points[k][0] - event.x))
+        px, py = self.points[i]
+        started, skill, afk = self.series[i]
+        c.create_line(px, self.PAD_T, px, c.winfo_height() - self.PAD_B, fill=MUTED, dash=(2, 3), tags='hover')
+        c.create_oval(px - 5, py - 5, px + 5, py + 5, outline=TEXT, width=2, tags='hover')
+        average = f"\nAverage of the last 50: {self.averages[i]:.0f}" if i < len(self.averages) else ""
+        text = (f"{time.strftime('%d %b %H:%M', time.localtime(started))}\nRating {skill:g}{average}"
+                + ("\nThe bot stood AFK" if afk else ""))
+        font = tkfont.Font(family=FONT, size=-12)
+        lines = text.split('\n')
+        w = max(font.measure(line) for line in lines) + 16
+        h = len(lines) * 16 + 10
+        bx = px + 12 if px + 12 + w < c.winfo_width() else px - 12 - w
+        by = min(max(py - h / 2, 4), c.winfo_height() - h - 4)
+        c.create_rectangle(bx, by, bx + w, by + h, fill=BG, outline=CARD_BORDER, tags='hover')
+        c.create_text(bx + 8, by + 5, text=text, anchor='nw', fill=TEXT, font=font, tags='hover')
 
 
 class FlowDiagram:
@@ -561,19 +718,128 @@ class App:
             pass
 
     def build_skill(self, tab):
-        """Placeholder until the skill rating import is released."""
+        """Import an Activision data export, then the rating per game, what to do next and a chart."""
         tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(2, weight=1)
+
+        # Import.
         box = card(tab)
-        box.grid(row=0, column=0, sticky='nwe')
-        top = ctk.CTkFrame(box, fg_color='transparent')
-        top.pack(anchor='w', padx=20, pady=(16, 4))
-        heading(top, "Skill rating").pack(side='left')
-        chip(top, "Coming soon", NEUTRAL, MUTED).pack(side='left', padx=(10, 0))
-        ctk.CTkLabel(box, text="Soon you can point the app at your Activision data export. It is read on this "
-                               "computer to show your skill rating per game, and when to play normally or stand "
-                               "AFK to bring it down.",
-                     text_color=MUTED, anchor='w', justify='left', wraplength=900,
-                     font=ctk.CTkFont(FONT, 13)).pack(anchor='w', padx=20, pady=(0, 18))
+        box.grid(row=0, column=0, sticky='we', pady=(0, 8))
+        box.grid_columnconfigure(0, weight=1)
+        heading(box, "Activision data export").grid(row=0, column=0, sticky='w', padx=20, pady=(14, 2))
+        ctk.CTkLabel(box, text="Request a copy of your data from Activision; they email you a zip. Choose that zip "
+                               "here. It's read on this computer: the app keeps only each match's time, skill "
+                               "rating, mode, map and result. With sharing on, it sends only the skill rating of "
+                               "matches the leaderboard already has.",
+                     text_color=MUTED, anchor='w', justify='left', wraplength=760,
+                     font=ctk.CTkFont(FONT, 13)).grid(row=1, column=0, sticky='w', padx=20)
+        self.skill_btn = ctk.CTkButton(box, text="Choose export…", width=150, height=36, corner_radius=9,
+                                       fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                       font=ctk.CTkFont(FONT, 14, 'bold'), command=self.choose_export)
+        self.skill_btn.grid(row=0, column=1, rowspan=2, padx=20, pady=14)
+        self.skill_status = ctk.CTkLabel(box, text="", text_color=TEXT, anchor='w', justify='left',
+                                         wraplength=900, font=ctk.CTkFont(FONT, 13))
+        self.skill_status.grid(row=2, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 14))
+
+        # Rating and advice for one game.
+        overview = card(tab)
+        overview.grid(row=1, column=0, sticky='we', pady=(0, 8))
+        overview.grid_columnconfigure(tuple(range(4)), weight=1, uniform='skill')
+        top = ctk.CTkFrame(overview, fg_color='transparent')
+        top.grid(row=0, column=0, columnspan=4, sticky='we', padx=16, pady=(14, 4))
+        top.grid_columnconfigure(1, weight=1)
+        heading(top, "Your skill rating").grid(row=0, column=0, sticky='w')
+        self.skill_game = ctk.CTkOptionMenu(top, values=["No export yet"], width=170,
+                                            command=lambda _: self.refresh_skill())
+        self.skill_game.grid(row=0, column=2)
+        self.skill_values = {}
+        for i, (key, label) in enumerate([('average', "Average of the last 50 matches"),
+                                          ('trend', "Trend over the last 50 matches"),
+                                          ('band', "Usual range of that average"),
+                                          ('matches', "Matches in the export")]):
+            stat = ctk.CTkFrame(overview, fg_color=BG, corner_radius=10)
+            stat.grid(row=1, column=i, sticky='we', padx=(16 if i == 0 else 4, 16 if i == 3 else 4), pady=(4, 8))
+            value = ctk.CTkLabel(stat, text="–", text_color=TEXT, font=ctk.CTkFont(FONT, 20, 'bold'), anchor='w')
+            value.pack(anchor='w', padx=12, pady=(8, 0))
+            caption = ctk.CTkLabel(stat, text=label, text_color=MUTED, font=ctk.CTkFont(FONT, 11), anchor='w')
+            caption.pack(anchor='w', padx=12, pady=(0, 8))
+            self.skill_values[key] = (value, caption)
+        advice = ctk.CTkFrame(overview, fg_color='transparent')
+        advice.grid(row=2, column=0, columnspan=4, sticky='we', padx=16, pady=(0, 14))
+        self.skill_chip = chip(advice, "–", NEUTRAL, MUTED)
+        self.skill_chip.pack(side='left')
+        self.skill_advice = ctk.CTkLabel(advice, text="", text_color=MUTED, anchor='w', justify='left',
+                                         wraplength=760, font=ctk.CTkFont(FONT, 13))
+        self.skill_advice.pack(side='left', padx=(12, 0))
+
+        # Chart.
+        chart_card = card(tab)
+        chart_card.grid(row=2, column=0, sticky='nswe')
+        chart_card.grid_columnconfigure(0, weight=1)
+        chart_card.grid_rowconfigure(1, weight=1)
+        heading(chart_card, f"Last {skill_import.SERIES_MATCHES} matches").grid(
+            row=0, column=0, sticky='w', padx=16, pady=(14, 0))
+        self.skill_chart = SkillChart(chart_card)
+        self.skill_chart.canvas.grid(row=1, column=0, sticky='nswe', padx=12, pady=(4, 12))
+        self.skill_importing = False
+        self.refresh_skill()
+
+    def choose_export(self):
+        if self.skill_importing:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Choose your Activision data export",
+            initialdir=os.path.join(os.path.expanduser('~'), 'Downloads'),
+            filetypes=[("Activision data export", "*.zip *.html *.htm"), ("All files", "*.*")])
+        if not path:
+            return
+        self.skill_importing = True
+        self.skill_btn.configure(state='disabled', text="Reading…")
+        self.skill_status.configure(text=f"Reading {os.path.basename(path)}…", text_color=MUTED)
+
+        def run():
+            try:
+                message, ok = skill_import_message(skill_import.import_export(path)), True
+            except ValueError as e:
+                message, ok = str(e), False
+            except Exception as e:  # never let a strange file take the app down
+                message, ok = f"Couldn't read the export: {e}", False
+            self.root.after(0, self.export_imported, message, ok)
+        threading.Thread(target=run, daemon=True).start()
+
+    def export_imported(self, message, ok):
+        self.skill_importing = False
+        self.skill_btn.configure(state='normal', text="Choose export…")
+        self.skill_status.configure(text=message, text_color=TEXT if ok else DANGER)
+        print(f"Skill rating import: {message}")
+        if ok:
+            self.refresh_skill()
+
+    def refresh_skill(self):
+        games = {bot.GAME_NAMES.get(g, g): g for g in skill_import.games()}
+        if not games:
+            self.skill_game.configure(values=["No export yet"], state='disabled')
+            self.skill_game.set("No export yet")
+            self.skill_chart.show([], [], None)
+            return
+        self.skill_game.configure(values=list(games), state='normal')
+        if self.skill_game.get() not in games:
+            self.skill_game.set(next(iter(games)))
+        info = skill_import.summary(games[self.skill_game.get()])
+        values = self.skill_values
+        values['average'][0].configure(text=f"{info['average']:.0f}")
+        values['average'][1].configure(
+            text=f"Average of the last 50 (last match {info['latest']:g} on "
+                 f"{time.strftime('%d %b', time.localtime(info['latest_at']))})")
+        values['trend'][0].configure(text=skill_trend_text(info['trend']))
+        low, high = info['band']
+        values['band'][0].configure(text=f"{low:.0f} to {high:.0f}")
+        values['matches'][0].configure(text=str(info['matches']))
+        values['matches'][1].configure(text=f"Matches in the export, {info['afk_matches']} with the bot")
+        label, color, explanation = SKILL_ADVICE[info['recommendation']]
+        self.skill_chip.configure(text=f"  {label}  ", fg_color=color, text_color='white')
+        self.skill_advice.configure(text=explanation)
+        self.skill_chart.show(info['series'], info['averages'], info['band'])
 
     def refresh_history(self):
         rows = bot.load_history()
@@ -1141,7 +1407,7 @@ def check_local_data():
     (in a temporary folder, never the user's data) and the leaderboard server is set. No network."""
     import tempfile
     import local_db
-    import skill_import  # noqa: F401  (bundled for the skill rating page, not shown yet)
+    import skill_import  # noqa: F401  (the Skill rating page)
     if not stats_client.available():
         raise SystemExit("No leaderboard server is configured (stats_client.DEFAULT_SERVER_URL).")
     previous = local_db.DB_FILE

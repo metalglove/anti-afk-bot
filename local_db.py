@@ -5,6 +5,9 @@
                  leaderboard (share_state). The match id is also the lobby id on the server.
 - skill_history: the match columns read from an Activision data export (skill_import.py).
 - identity:      the leaderboard identity per server (stats_client.py).
+- sessions:      every AFK session: Start to Stop in the app. Saved when it starts and
+                 after every match, so one that ends with the app closing unexpectedly
+                 is closed at the next start (close_open_sessions) with what it had.
 
 To be safe in a synced or shared folder anyway, the database uses SQLite's default
 rollback journal (no -wal/-shm files next to it), every write is one short transaction,
@@ -46,7 +49,7 @@ CSV_FILE = os.path.join(APP_DIR, 'matches.csv')  # where older versions wrote it
 DEFAULT_GAME = 'cod.exe'      # matches.csv rows from before games were recorded were MW4
 CSV_TIME_FORMAT = '%Y-%m-%d %H:%M'  # local time, as matches.csv wrote it
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id          TEXT PRIMARY KEY,           -- uuid4; also the lobby id on the server
@@ -93,6 +96,23 @@ CREATE TABLE IF NOT EXISTS identity (
     history_imported INTEGER NOT NULL DEFAULT 0  -- unused: the one-time history import is gone
 );
 """
+# Version 2: AFK sessions.
+SESSIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id           TEXT PRIMARY KEY,          -- uuid4; also the session id on the server
+    game         TEXT,                      -- None until the game window was found
+    started_at   REAL NOT NULL,             -- unix seconds, UTC
+    ended_at     REAL NOT NULL,             -- Stop, or the last match while it's still open
+    matches      INTEGER NOT NULL DEFAULT 0,
+    match_time_s INTEGER NOT NULL DEFAULT 0,
+    kicks        INTEGER NOT NULL DEFAULT 0,
+    open         INTEGER NOT NULL DEFAULT 1, -- 1 while the bot runs
+    share_state  TEXT NOT NULL DEFAULT 'local',  -- local | queued | sent | skipped
+    server       TEXT,
+    shared_at    REAL
+);
+CREATE INDEX IF NOT EXISTS sessions_share ON sessions (share_state, server, started_at);
+"""
 MATCH_COLUMNS = ('id', 'game', 'started_at', 'duration_s', 'result', 'precise', 'players', 'team_scores',
                  'final_read', 'share_state', 'server', 'shared_at', 'attempts', 'skill', 'skill_sent')
 SKILL_COLUMNS = ('game', 'start', 'end', 'skill', 'mode', 'map', 'outcome', 'score', 'kills', 'deaths')
@@ -112,16 +132,23 @@ def _open():
     return conn
 
 
+def _run(conn, script):
+    # One statement at a time: executescript() would commit the open transaction.
+    statement = ''
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ''
+
+
 def _migrate(conn):
     version = conn.execute('PRAGMA user_version').fetchone()[0]
     if version < 1:
-        # One statement at a time: executescript() would commit the open transaction.
-        statement = ''
-        for line in SCHEMA.splitlines(keepends=True):
-            statement += line
-            if sqlite3.complete_statement(statement):
-                conn.execute(statement)
-                statement = ''
+        _run(conn, SCHEMA)
+    if version < 2:
+        _run(conn, SESSIONS_SCHEMA)
+    if version < SCHEMA_VERSION:
         conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
 
@@ -302,6 +329,75 @@ def shared_matches(server, game=None):
             rows = conn.execute("""SELECT * FROM matches WHERE share_state = 'sent' AND server = ? AND game = ?
                                     ORDER BY started_at, rowid""", (server, game)).fetchall()
     return [_row(r) for r in rows]
+
+
+# -- sessions -------------------------------------------------------------------
+
+SESSION_FIELDS = ('game', 'ended_at', 'matches', 'match_time_s', 'kicks')
+
+
+def start_session(started_at, game=None):
+    """Save a session that just started; returns its id."""
+    session_id = str(uuid.uuid4())
+    with transaction() as conn:
+        conn.execute('INSERT INTO sessions (id, game, started_at, ended_at) VALUES (?, ?, ?, ?)',
+                     (session_id, game, float(started_at), float(started_at)))
+    return session_id
+
+
+def update_session(session_id, close=False, **fields):
+    """Save how a session is going (SESSION_FIELDS); close=True when it's over. A closed
+    session doesn't change any more."""
+    unknown = set(fields) - set(SESSION_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown session fields: {sorted(unknown)}")
+    sets = [f'{key} = ?' for key in fields] + (['open = 0'] if close else [])
+    if not sets:
+        return
+    values = [int(round(v)) if k in ('matches', 'match_time_s', 'kicks') else v for k, v in fields.items()]
+    with transaction() as conn:
+        conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE id = ? AND open = 1", (*values, session_id))
+
+
+def close_open_sessions():
+    """Close sessions left open by an app that didn't stop normally (they end at their
+    last saved match). Call before any session of this run starts. Returns how many."""
+    with transaction() as conn:
+        return conn.execute('UPDATE sessions SET open = 0 WHERE open = 1').rowcount
+
+
+def sessions():
+    """Every session, oldest first."""
+    with transaction(write=False) as conn:
+        rows = conn.execute('SELECT * FROM sessions ORDER BY started_at, rowid').fetchall()
+    return [dict(r) for r in rows]
+
+
+def queue_sessions(server, min_duration):
+    """Queue every closed session never shared, with a game and lasting at least
+    `min_duration` seconds, for `server`. Returns how many."""
+    with transaction() as conn:
+        return conn.execute("""UPDATE sessions SET share_state = 'queued', server = ?
+                                WHERE share_state = 'local' AND open = 0 AND game IS NOT NULL
+                                  AND ended_at - started_at >= ?""", (server, float(min_duration))).rowcount
+
+
+def queued_sessions(server, limit=None):
+    """Sessions waiting to be sent to `server`, oldest first (at most `limit`)."""
+    query = "SELECT * FROM sessions WHERE share_state = 'queued' AND server = ? ORDER BY started_at, rowid"
+    params = (server,)
+    if limit is not None:
+        query += ' LIMIT ?'
+        params += (int(limit),)
+    with transaction(write=False) as conn:
+        return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+
+def mark_session_shared(session_id, state):
+    """After an upload: 'sent' (the server has it) or 'skipped' (it never will)."""
+    with transaction() as conn:
+        conn.execute('UPDATE sessions SET share_state = ?, shared_at = ? WHERE id = ?',
+                     (state, time.time(), session_id))
 
 
 # -- identity -------------------------------------------------------------------

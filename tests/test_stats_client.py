@@ -229,6 +229,68 @@ class Uploader(TempFiles):
             self.assertEqual(waits, [stats_client.RETRY_MIN], status)  # tries again later
             self.assertEqual(stats_client.queued(), 1, status)  # the match waits on this PC
 
+    def finished_session(self, start, length=3600, game='cod.exe'):
+        sid = local_db.start_session(start)
+        local_db.update_session(sid, close=True, game=game, ended_at=start + length, matches=5,
+                                match_time_s=3000, kicks=1)
+        return sid
+
+    def test_sessions_go_out_after_the_matches(self):
+        self.identity()
+        stats_client.enqueue('cod.exe', time.time() - 700, 600, 'victory', [])
+        a, b, c = (self.finished_session(time.time() - k * 7200) for k in (5, 4, 3))
+        self.assertEqual(stats_client.queue_sessions(), 3)
+        sent = []
+
+        def fake(method, path, body=None, identity=None, timeout=None):
+            sent.append(path)
+            if path == '/v1/lobbies/batch':
+                return {'results': [{'id': body['lobbies'][0]['id'], 'status': 'accepted'}], 'accepted': 1}
+            self.assertEqual(set(body['sessions'][0]), {'id', 'game', 'started_at', 'ended_at', 'matches',
+                                                        'match_time_s', 'kicks', 'app_version'})
+            return {'results': [{'id': a, 'status': 'accepted'}, {'id': b, 'status': 'rejected'},
+                                {'id': c, 'status': 'later', 'retry_after': 500}], 'accepted': 1}
+
+        with patch.object(stats_client, 'request', side_effect=fake):
+            self.assertEqual(stats_client.step(), 0)  # matches first; none left, so straight on
+            self.assertEqual(stats_client.step(), 500)  # then sessions; one waits for the daily limit
+        self.assertEqual(sent, ['/v1/lobbies/batch', '/v1/sessions'])
+        states = {s['id']: s['share_state'] for s in local_db.sessions()}
+        self.assertEqual(states, {a: 'sent', b: 'skipped', c: 'queued'})
+
+    def test_a_server_without_sessions_keeps_them_for_later(self):
+        self.identity()
+        sid = self.finished_session(time.time() - 7200)
+        stats_client.queue_sessions()
+        with patch.object(stats_client, 'request', side_effect=stats_client.ServerError(404, 'not_found')):
+            self.assertEqual(stats_client.step(), 3600)
+        self.assertEqual([s['id'] for s in local_db.queued_sessions(SERVER)], [sid])
+
+    def test_sessions_are_only_queued_while_sharing_with_an_identity(self):
+        self.finished_session(time.time() - 7200)
+        self.assertEqual(stats_client.queue_sessions(), 0)  # no identity yet
+        self.identity()
+        stats_client.enabled.clear()
+        self.assertEqual(stats_client.queue_sessions(), 0)  # sharing off
+        stats_client.enabled.set()
+        self.assertEqual(stats_client.queue_backlog(), 0)  # no matches; the session is queued with it
+        self.assertEqual(len(local_db.queued_sessions(SERVER)), 1)
+
+    def test_the_bot_saves_its_session_and_queues_it_on_stop(self):
+        self.identity()
+        with (patch.dict(anti_afk.stats, {'matches': 0, 'match_time': 0.0, 'kicks': 0}),
+              patch.dict(anti_afk.session, {'id': local_db.start_session(time.time() - 3600)}),
+              patch.object(anti_afk, 'active_game', 'cod.exe')):
+            anti_afk.stats.update(matches=3, match_time=1800.4, kicks=1)
+            anti_afk.save_session()
+            [row] = local_db.sessions()
+            self.assertEqual((row['game'], row['matches'], row['match_time_s'], row['kicks'], row['open']),
+                             ('cod.exe', 3, 1800, 1, 1))
+            anti_afk.save_session(close=True)
+            self.assertIsNone(anti_afk.session['id'])
+        [row] = local_db.sessions()
+        self.assertEqual((row['open'], row['share_state']), (0, 'queued'))
+
     def test_batch_results_map_to_share_states(self):
         self.identity()
         ids = [local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory') for i in range(4)]

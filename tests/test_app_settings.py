@@ -106,5 +106,38 @@ class HistoryPages(unittest.TestCase):
         self.assertEqual(app.history_page([], 0), ([], 0, 1, 0, 0))
 
 
+@unittest.skipIf(app is None, "needs the app's dependencies")
+class SkillPage(unittest.TestCase):
+    def test_gridlines_cover_every_rating(self):
+        for low, high in ((-136, 412), (0, 1), (5, 5), (1200, 1290), (-40, -3)):
+            ticks = app.nice_ticks(low, high)
+            self.assertLessEqual(ticks[0], low, (low, high))
+            self.assertGreaterEqual(ticks[-1], high, (low, high))
+            self.assertTrue(2 <= len(ticks) <= 7, ticks)
+            steps = {round(b - a, 9) for a, b in zip(ticks, ticks[1:])}
+            self.assertEqual(len(steps), 1, ticks)  # evenly spaced
+
+    def test_trend_in_words(self):
+        self.assertEqual(app.skill_trend_text(None), "–")
+        self.assertEqual(app.skill_trend_text(0.3), "Steady")
+        self.assertEqual(app.skill_trend_text(4.6), "Rising 5 a match")
+        self.assertEqual(app.skill_trend_text(-2), "Falling 2 a match")
+
+    def test_import_message(self):
+        report = {'games': {'cod.exe': {'matches': 858, 'new': 12, 'matched_lobbies': 189},
+                            'cod24-cod.exe': {'matches': 124, 'new': 0, 'matched_lobbies': 0}},
+                  'sent': 1, 'send_error': "Couldn't reach the leaderboard. Import the export again later."}
+        self.assertEqual(app.skill_import_message(report).splitlines(), [
+            "MW4: 858 matches in the export (12 new); 189 are matches the bot stood AFK in.",
+            "Black Ops 6: 124 matches in the export (nothing new); 0 are matches the bot stood AFK in.",
+            "Sent the skill rating of 1 match to the leaderboard.",
+            "Couldn't reach the leaderboard. Import the export again later."])
+        self.assertEqual(app.skill_import_message({'games': {}, 'sent': 0, 'send_error': None}),
+                         "The export has no multiplayer matches.")
+
+    def test_every_recommendation_has_advice(self):
+        self.assertEqual(set(app.SKILL_ADVICE), {'play', 'afk', 'keep'})
+
+
 if __name__ == '__main__':
     unittest.main()

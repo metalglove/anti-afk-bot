@@ -77,8 +77,22 @@ class Schema(TempDb):
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         conn.close()
         self.assertEqual(version, local_db.SCHEMA_VERSION)
-        self.assertEqual(tables, {'matches', 'skill_history', 'identity'})
+        self.assertEqual(tables, {'matches', 'skill_history', 'identity', 'sessions'})
         self.assertEqual(len(local_db.matches()), 2)
+
+    def test_a_version_1_database_gets_sessions_and_keeps_its_matches(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)  # as the app before sessions left it
+        local_db._run(conn, local_db.SCHEMA)
+        conn.execute('PRAGMA user_version = 1')
+        conn.execute("INSERT INTO matches (id, game, started_at, duration_s, result) "
+                     "VALUES ('m1', 'cod.exe', 1000, 600, 'victory')")
+        conn.close()
+        local_db.start_session(5000.0)
+        self.assertEqual([m['id'] for m in local_db.matches()], ['m1'])
+        self.assertEqual(len(local_db.sessions()), 1)
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+        conn.close()
 
     def test_no_wal_files_next_to_the_database(self):
         for i in range(5):
@@ -174,6 +188,44 @@ class Sharing(TempDb):
                             VALUES (?, 'id', 's', 'Idle-Otter-1234', 5.0, 1)""", (SERVER,))
         self.assertEqual(local_db.load_identity(SERVER), {'client_id': 'id', 'secret': 's',
                                                           'display_name': 'Idle-Otter-1234', 'enabled_at': 5.0})
+
+
+class Sessions(TempDb):
+    def test_a_session_is_saved_as_it_goes_and_closed_once(self):
+        sid = local_db.start_session(1000.0)
+        [row] = local_db.sessions()
+        self.assertEqual((row['game'], row['started_at'], row['ended_at'], row['open']), (None, 1000.0, 1000.0, 1))
+        local_db.update_session(sid, game='cod.exe', ended_at=1700.0, matches=1, match_time_s=599.6, kicks=0)
+        local_db.update_session(sid, close=True, ended_at=4000.0, matches=4, match_time_s=2400.2, kicks=1)
+        local_db.update_session(sid, ended_at=9999.0, matches=99)  # closed: no change any more
+        [row] = local_db.sessions()
+        self.assertEqual((row['game'], row['ended_at'], row['matches'], row['match_time_s'], row['kicks'], row['open']),
+                         ('cod.exe', 4000.0, 4, 2400, 1, 0))
+        with self.assertRaises(ValueError):
+            local_db.update_session(sid, started_at=1.0)
+
+    def test_sessions_left_open_are_closed_at_the_next_start(self):
+        sid = local_db.start_session(1000.0)
+        local_db.update_session(sid, game='cod.exe', ended_at=2000.0, matches=2)  # then the power went out
+        self.assertEqual(local_db.queue_sessions(SERVER, 120), 0)  # an open one isn't sent
+        self.assertEqual(local_db.close_open_sessions(), 1)
+        self.assertEqual(local_db.close_open_sessions(), 0)
+        [row] = local_db.sessions()
+        self.assertEqual((row['ended_at'], row['matches'], row['open']), (2000.0, 2, 0))
+
+    def test_only_finished_sessions_with_a_game_that_lasted_are_queued(self):
+        ok = local_db.start_session(1000.0)
+        local_db.update_session(ok, close=True, game='cod.exe', ended_at=2000.0)
+        short = local_db.start_session(3000.0)
+        local_db.update_session(short, close=True, game='cod.exe', ended_at=3060.0)
+        no_game = local_db.start_session(4000.0)
+        local_db.update_session(no_game, close=True, ended_at=9000.0)
+        local_db.start_session(10000.0)  # still running
+        self.assertEqual(local_db.queue_sessions(SERVER, 120), 1)
+        self.assertEqual([s['id'] for s in local_db.queued_sessions(SERVER)], [ok])
+        local_db.mark_session_shared(ok, 'sent')
+        self.assertEqual(local_db.queued_sessions(SERVER), [])
+        self.assertEqual(local_db.queue_sessions(SERVER, 120), 0)  # sent once
 
 
 class CsvImport(TempDb):

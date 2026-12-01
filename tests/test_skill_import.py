@@ -134,10 +134,13 @@ class Matching(unittest.TestCase):
         self.assertEqual(skill_import.match_lobbies(self.ROWS, lobbies), {'b': 0})
 
     def test_matches_from_matches_csv_use_a_window_around_their_minute(self):
-        lobbies = [{'id': 'before', 'started_at': 1000 + 90, 'precise': False},
-                   {'id': 'after', 'started_at': 2000 - 90, 'precise': False},
-                   {'id': 'outside', 'started_at': 3000 + 91, 'precise': False}]
-        self.assertEqual(skill_import.match_lobbies(self.ROWS, lobbies), {'before': 0, 'after': 1})
+        # The minute is up to 60 s before the bot's real start: the window ends 60 s later.
+        lobbies = [{'id': 'late_start', 'started_at': 1000 + 180, 'precise': False},
+                   {'id': 'early_row', 'started_at': 2000 - 120, 'precise': False},
+                   {'id': 'outside', 'started_at': 3000 + 181, 'precise': False}]
+        self.assertEqual(skill_import.match_lobbies(self.ROWS, lobbies), {'late_start': 0, 'early_row': 1})
+        self.assertEqual(skill_import.match_lobbies(self.ROWS, [{'id': 'x', 'started_at': 1000 - 121, 'precise': False}]),
+                         {})
 
 
 class Import(TempDir):
@@ -257,33 +260,68 @@ class Summary(TempDir):
             local_db.link_skills('cod.exe', links)
 
     def test_no_data(self):
-        self.assertEqual(skill_import.summary('cod.exe'), {'latest': None, 'latest_at': None, 'trend': None,
-                                                           'band': None, 'recommendation': None, 'series': []})
+        self.assertEqual(skill_import.summary('cod.exe'), {'latest': None, 'latest_at': None, 'average': None,
+                                                           'trend': None, 'band': None, 'recommendation': None,
+                                                           'series': [], 'averages': [], 'matches': 0,
+                                                           'afk_matches': 0})
         self.assertEqual(skill_import.games(), [])
 
-    def test_default_band_is_the_25th_and_50th_percentile(self):
-        self.history([100, 200, 300, 400, 500])
+    def test_rolling_average_of_the_last_50(self):
+        self.assertEqual(skill_import.rolling_averages([100, 200, 300, 400, 500]), [100, 150, 200, 250, 300])
+        averages = skill_import.rolling_averages(list(range(120)))
+        self.assertEqual(averages[49], 24.5)    # 0..49
+        self.assertEqual(averages[119], 94.5)   # 70..119: older matches no longer count
+
+    def test_default_band_is_the_25th_and_50th_percentile_of_the_average(self):
+        self.history([100, 200, 300, 400, 500])  # running averages 100, 150, 200, 250, 300
         summary = skill_import.summary('cod.exe')
-        self.assertEqual(summary['band'], (200, 300))
-        self.assertEqual(summary['recommendation'], 'afk')  # 500 is high: stand AFK again
+        self.assertEqual(summary['band'], (150, 200))
+        self.assertEqual((summary['average'], summary['latest']), (300, 500))
+        self.assertEqual(summary['recommendation'], 'afk')  # the average is high: stand AFK again
         self.assertAlmostEqual(summary['trend'], 100)
         self.assertEqual(skill_import.games(), ['cod.exe'])
 
+    def test_counts_matches_and_those_with_the_bot(self):
+        self.history([100, 200, 300], afk=True)
+        later = [skill_import.Match(2_000_000 + i * 900, 2_000_000 + i * 900 + 600, s, 'Hardpoint', 'Sentry',
+                                    'win', 0, 0, 0) for i, s in enumerate([400, 500])]  # played without the bot
+        local_db.add_skill_rows('cod.exe', later)
+        summary = skill_import.summary('cod.exe')
+        self.assertEqual((summary['matches'], summary['afk_matches']), (5, 3))
+        self.assertEqual([afk for _, _, afk in summary['series']], [True, True, True, False, False])
+
     def test_play_keep_and_afk(self):
-        self.history([100, 200, 300, 400, 150])
-        self.assertEqual(skill_import.summary('cod.exe')['recommendation'], 'play')  # 150 <= 25th pct (150)
+        self.history([400] * 4 + [100] * 6)  # the average falls to 220, the lowest it's been
+        summary = skill_import.summary('cod.exe')
+        self.assertAlmostEqual(summary['average'], 220)
+        self.assertEqual(summary['recommendation'], 'play')
         self.assertEqual(skill_import.summary('cod.exe', low=100, high=300)['recommendation'], 'keep')
         self.assertEqual(skill_import.summary('cod.exe', low=0, high=150)['recommendation'], 'afk')
 
+    def test_one_low_match_doesnt_change_the_advice(self):
+        # The rating climbed to 600; then one match at 100, the lowest ever. Matchmaking goes
+        # by the last 50, so the average is still high: stand AFK, not "play normally".
+        self.history([200] * 50 + [600] * 49 + [100])
+        summary = skill_import.summary('cod.exe')
+        self.assertEqual(summary['latest'], 100)
+        self.assertAlmostEqual(summary['average'], 590)
+        self.assertEqual(summary['recommendation'], 'afk')
+
     def test_band_uses_the_last_90_days(self):
+        # Only the averages of the last 90 days make the band, though older matches are in them.
         self.history([1000] * 10 + [100, 110, 120], older=10)
-        self.assertEqual(skill_import.summary('cod.exe')['band'], (105, 110))
+        low, high = skill_import.summary('cod.exe')['band']
+        averages = [(10000 + 100) / 11, (10000 + 210) / 12, (10000 + 330) / 13]
+        self.assertAlmostEqual(low, (averages[2] + averages[1]) / 2)
+        self.assertAlmostEqual(high, averages[1])
 
     def test_series_and_trend_are_limited(self):
         self.history(list(range(300)), afk=True)
         summary = skill_import.summary('cod.exe')
         self.assertEqual(len(summary['series']), 200)
         self.assertEqual(summary['series'][-1][1:], (299, True))
+        self.assertEqual(len(summary['averages']), 200)
+        self.assertAlmostEqual(summary['averages'][-1], 274.5)  # 250..299
         self.assertAlmostEqual(summary['trend'], 1)
 
 

@@ -8,6 +8,10 @@ On by default; the user can turn off "Share with the leaderboard" in Settings. W
   the names and teams read from its scoreboard, and sent in the background in batches of
   up to 100 (one batch a minute; the server takes at most 480 matches a day per
   identity, and says when to send the rest). A match it calls implausible is skipped.
+- Every AFK session (Start to Stop, saved in afk.db by the bot) is queued when it ends
+  and sent after the matches, up to 50 at once: game, start, end, matches, time in
+  matches and kicks. One the app didn't get to stop (a crash, a power cut) is closed
+  at the next start with what it had at its last match.
 - While the app is open, a heartbeat tells the server every 30 s what the bot is doing
   (state, game, match and session start, matches this session), so the maintainer can
   see who is AFKing right now. The server doesn't store it.
@@ -40,6 +44,7 @@ SHARED_RESULTS = ('victory', 'defeat', 'tie', 'over')
 MIN_DURATION = 120          # the server rejects shorter matches
 SKILL_BATCH = 1000          # lobby skills per request (the server's limit)
 LOBBY_BATCH = 100           # matches per upload request (the server's limit)
+SESSION_BATCH = 50          # sessions per upload request (the server's limit)
 BATCH_GAP = 60              # seconds between upload requests (the server takes one a minute)
 TIMEOUT = 20
 RETRY_MIN, RETRY_MAX = 60, 1800
@@ -245,6 +250,22 @@ def queue_backlog():
     if count:
         print(f"Sending {count} earlier match{'es' if count != 1 else ''} to the leaderboard.")
         _wake.set()
+    queue_sessions()
+    return count
+
+
+def queue_sessions():
+    """Queue every finished session not shared yet (it goes out after the matches).
+    Needs sharing on and an identity. Returns how many were queued."""
+    if not (available() and enabled.is_set() and load_identity().get('client_id')):
+        return 0
+    try:
+        count = local_db.queue_sessions(SERVER_URL, MIN_DURATION)
+    except local_db.sqlite3.Error as e:
+        print(f"   Couldn't queue sessions for the leaderboard: {e}")
+        return 0
+    if count:
+        _wake.set()
     return count
 
 
@@ -299,8 +320,7 @@ def send_batch(identity):
     matches = local_db.queued_matches(SERVER_URL, limit=LOBBY_BATCH)
     if not matches:
         status['queued'] = 0
-        _set('ready', '')
-        return 3600
+        return send_sessions(identity)
     try:
         reply = request('POST', '/v1/lobbies/batch', {'lobbies': [_payload(m) for m in matches]}, identity)
     except ServerError as e:
@@ -343,6 +363,45 @@ def unreachable(status):
     """Whether an HTTP status means the server can't be reached right now: no connection, a
     gateway error, or Cloudflare's own errors (520-530, e.g. 530 while the server is off)."""
     return status == 0 or status in (502, 503, 504) or 520 <= status <= 530
+
+
+def _session_payload(session):
+    return {'id': session['id'], 'game': session['game'], 'started_at': round(session['started_at'], 1),
+            'ended_at': round(session['ended_at'], 1), 'matches': int(session['matches']),
+            'match_time_s': int(session['match_time_s']), 'kicks': int(session['kicks']),
+            'app_version': app_version()}
+
+
+def send_sessions(identity):
+    """Send the oldest queued sessions (once no match is waiting). Returns seconds to wait
+    before the next step."""
+    sessions = local_db.queued_sessions(SERVER_URL, limit=SESSION_BATCH)
+    if not sessions:
+        _set('ready', '')
+        return 3600
+    try:
+        reply = request('POST', '/v1/sessions', {'sessions': [_session_payload(s) for s in sessions]}, identity)
+    except ServerError as e:
+        if e.status in (404, 405):  # an older server without sessions: keep them for later
+            _set('ready', '')
+            return 3600
+        if e.status == 429:
+            return max(30, e.retry_after or BATCH_GAP)
+        raise
+    by_id = {r.get('id'): r for r in reply.get('results') or [] if isinstance(r, dict)}
+    later = []
+    for session in sessions:
+        result = by_id.get(session['id']) or {}
+        if result.get('status') in ('accepted', 'duplicate'):
+            local_db.mark_session_shared(session['id'], 'sent')
+        elif result.get('status') == 'rejected':
+            local_db.mark_session_shared(session['id'], 'skipped')
+        elif result.get('status') == 'later':
+            later.append(int(result.get('retry_after') or BATCH_GAP))
+    _set('ready', '')
+    if later:
+        return max(BATCH_GAP, max(later))
+    return 0 if len(sessions) == SESSION_BATCH else 3600
 
 
 def run():
@@ -458,6 +517,12 @@ def run_heartbeat():
 
 def start():
     _stop.clear()
+    try:
+        closed = local_db.close_open_sessions()  # left open by a run that didn't stop normally
+        if closed:
+            print(f"Closed {closed} session{'s' if closed != 1 else ''} the app didn't get to stop.")
+    except local_db.sqlite3.Error as e:
+        print(f"   Couldn't check for unfinished sessions: {e}")
     status['queued'] = queued()
     identity = load_identity()
     status['display_name'] = identity.get('display_name')

@@ -15,6 +15,8 @@ Supports **Modern Warfare 4** and **Black Ops 6**.
   reports and the inactivity notice.
 - Never clicks anything in the store or on purchase screens.
 - Keeps a history of every match it played.
+- Shows your skill rating from your Activision data export, and when to play normally
+  or stand AFK (**Skill rating** tab).
 
 ## Get started
 
@@ -33,8 +35,10 @@ In the game, **F8** pauses or resumes the bot and **F9** stops it.
 The app shares the matches it plays with the public leaderboard at
 [reverseboost.me](https://reverseboost.me). You show up under a random name, never your
 gamertag. It sends each match's result and length, and the names and teams on its
-scoreboard (the bot opens the scoreboard with **Tab** for a moment). Matches you played
-before are sent too.
+scoreboard (the bot opens the scoreboard with **Tab** for a moment), and each AFK
+session (Start to Stop). Matches you played before are sent too. If you import your
+Activision data export, only the skill rating of matches the leaderboard already has is
+sent; the export itself stays on your computer.
 
 Sharing is on by default. Turn it off in **Settings → Share with the leaderboard**. To
 have your data deleted, ask the maintainer.
