@@ -2,8 +2,10 @@
 
 The test that runs the update script itself only runs on Windows (it needs cmd and robocopy).
 """
+import hashlib
 import os
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -69,7 +71,8 @@ def make_zip(folder, version='2.0.0'):
         z.writestr('AntiAFK/AntiAFK.exe', 'new exe')
         z.writestr('AntiAFK/_internal/lib.dll', 'lib')
         z.writestr('AntiAFK/settings.json', '{}')
-    return {'version': version, 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'), 'size': 1}
+    return {'version': version, 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
+            'size': os.path.getsize(zip_path)}
 
 
 class Install(unittest.TestCase):
@@ -146,10 +149,12 @@ class Download(unittest.TestCase):
         zip_path = os.path.join(self.tmp.name, 'broken.zip')
         with open(zip_path, 'w') as f:
             f.write('not a zip')
-        update = {'version': '2.0.0', 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'), 'size': 1}
+        update = {'version': '2.0.0', 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
+                  'size': os.path.getsize(zip_path)}
         with self.assertRaises(zipfile.BadZipFile):
             updater.download(update)
         self.assertIsNone(updater.downloaded(update))
+        self.assertFalse(os.path.exists(updater.download_dir(update)))  # nothing left in the temp folder
 
     def test_read_only_app_folder_fails_before_downloading(self):
         with (patch.object(updater, 'can_write', return_value=False),
@@ -245,6 +250,16 @@ class Flow(unittest.TestCase):
         self.assertEqual(flow.state, updater.READY)
         self.assertTrue(flow.can_update())
 
+    def test_failed_install_without_the_download_downloads_again(self):
+        flow = self.found()
+        flow.start_download()
+        flow.download_done('work', bot_running=False)
+        flow.request_install()
+        flow.install_failed(download_kept=False)  # e.g. the temp folder was cleaned
+        self.assertEqual((flow.state, flow.work), (updater.AVAILABLE, None))
+        self.assertEqual(flow.chip_text(), "⬆ Update to 1.3.2")
+        self.assertEqual(flow.request_install(), 'download')
+
     def test_newer_version_replaces_a_finished_download(self):
         flow = self.found()
         flow.start_download()
@@ -260,6 +275,261 @@ class Flow(unittest.TestCase):
         self.assertFalse(flow.can_update())
         self.assertIsNone(flow.request_install())
         self.assertEqual((flow.chip_text(), flow.status_text()), ('', ''))
+
+
+class DownloadChecks(unittest.TestCase):
+    """download() checks the file against the release and never leaves half a download behind."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.app = os.path.join(self.tmp.name, 'app')
+        os.mkdir(self.app)
+        self.temp = os.path.join(self.tmp.name, 'temp')
+        os.mkdir(self.temp)
+        for p in (patch.object(tempfile, 'tempdir', self.temp),
+                  patch.object(updater, 'app_dir', lambda: self.app),
+                  patch.object(subprocess, 'Popen', side_effect=AssertionError("nothing may start"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def assert_nothing_left(self, update):
+        self.assertIsNone(updater.downloaded(update))
+        self.assertEqual(os.listdir(self.temp), [], "the half-done download is deleted")
+
+    def test_size_must_match_the_release(self):
+        update = make_zip(self.tmp.name)
+        for size in (update['size'] + 1, update['size'] - 1):  # cut short, or more than listed
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, 'incomplete or damaged'):
+                    updater.download({**update, 'size': size})
+                self.assert_nothing_left(update)
+        self.assertTrue(updater.download(update))  # the right size is fine
+
+    def test_without_a_listed_size_the_server_length_is_checked(self):
+        update = make_zip(self.tmp.name)
+
+        class Response(io.BytesIO):
+            headers = {'Content-Length': str(update['size'] + 10)}
+        with open(update['url'][len('file:///'):], 'rb') as f, \
+                patch.object(updater, '_get', return_value=Response(f.read())):
+            with self.assertRaises(ValueError):
+                updater.download({**update, 'size': 0})
+        self.assert_nothing_left(update)
+
+    def test_checksum_is_checked_when_the_release_has_one(self):
+        update = make_zip(self.tmp.name)
+        with open(update['url'][len('file:///'):], 'rb') as f:
+            good = 'sha256:' + hashlib.sha256(f.read()).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            updater.download({**update, 'digest': 'sha256:' + '0' * 64})
+        self.assert_nothing_left(update)
+        self.assertTrue(updater.download({**update, 'digest': good.upper().replace('SHA256', 'sha256')}))
+
+    def test_release_size_and_checksum_are_picked_up(self):
+        rel = release('v1.2.0', 'AntiAFK-v1.2.0-windows.zip')
+        rel['assets'][0].update(size=1234, digest='sha256:abc')
+        found = updater.pick_update(rel, '1.1.0')
+        self.assertEqual((found['size'], found['digest']), (1234, 'sha256:abc'))
+
+    def test_connection_lost_midway_deletes_the_partial_download(self):
+        update = make_zip(self.tmp.name)
+
+        class Broken(io.BytesIO):
+            headers = {}
+
+            def read(self, n=-1):
+                if self.tell():
+                    raise ConnectionResetError("connection lost")
+                return super().read(10)
+        with patch.object(updater, '_get', return_value=Broken(b'x' * 100)):
+            with self.assertRaises(OSError):
+                updater.download(update)
+        self.assert_nothing_left(update)
+
+    def test_a_zip_without_the_app_is_deleted(self):
+        zip_path = os.path.join(self.tmp.name, 'other.zip')
+        with zipfile.ZipFile(zip_path, 'w') as z:
+            z.writestr('readme.txt', 'no exe here')
+        update = {'version': '2.0.0', 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
+                  'size': os.path.getsize(zip_path)}
+        with self.assertRaisesRegex(ValueError, 'AntiAFK.exe'):
+            updater.download(update)
+        self.assert_nothing_left(update)
+
+    def test_any_failure_while_unpacking_deletes_the_partial_download(self):
+        update = make_zip(self.tmp.name)
+        with patch.object(updater.zipfile.ZipFile, 'extractall', side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                updater.download(update)
+        self.assert_nothing_left(update)
+
+    def test_problem_text(self):
+        self.assertEqual(updater.problem_text(OSError("offline")), "offline")
+        self.assertEqual(updater.problem_text(zipfile.BadZipFile()), "BadZipFile")
+        self.assertEqual(updater.problem_text(KeyError('url')), "Unexpected error (KeyError: 'url')")
+
+
+class SwapScript(unittest.TestCase):
+    """The update script's text and its decisions, walked in Python. Never runs it: cmd and
+    robocopy only run in UpdateScript below."""
+    SCRIPT = updater.UPDATE_SCRIPT
+
+    def walk(self, alive=False, codes=None, exists=lambda path: '.old' not in path):
+        """Follow the script's gotos like cmd would. alive: the app never closes. codes: exit
+        codes of the commands containing these texts (all others succeed).
+        exists: whether an `if [not] exist` path is there. Returns the commands run and the
+        exit code. Lines that aren't a jump or a flag are commands, run in order."""
+        lines = [line.strip() for line in self.SCRIPT.splitlines()]
+        labels = {line[1:]: i for i, line in enumerate(lines) if line.startswith(':')}
+        ran, flags, tries, errorlevel, i = [], set(), 0, 0, 0
+        codes = codes or {}
+
+        def run(command):
+            ran.append(command)
+            if 'tasklist' in command:
+                return 0 if alive else 1
+            return next((code for text, code in codes.items() if text in command), 0)
+        while i < len(lines):
+            line, i = lines[i], i + 1
+            self.assertLess(len(ran), 1000, "endless loop")
+            if not line or line.startswith((':', 'rem ', '@echo', 'setlocal', 'set "')):
+                continue
+            if m := re.fullmatch(r'goto (\w+)', line):
+                i = labels[m[1]]
+            elif m := re.fullmatch(r'exit /b (\d+)', line):
+                return ran, int(m[1])
+            elif line == 'set /a tries=0':
+                tries = 0
+            elif line == 'set /a tries+=1':
+                tries += 1
+            elif m := re.fullmatch(r'set (\w+)=1', line):
+                flags.add(m[1])
+            elif m := re.fullmatch(r'if %tries% geq (\d+) goto (\w+)', line):
+                i = labels[m[2]] if tries >= int(m[1]) else i
+            elif m := re.fullmatch(r'if errorlevel (\d+) goto (\w+)', line):
+                i = labels[m[2]] if errorlevel >= int(m[1]) else i
+            elif m := re.fullmatch(r'if (not )?(?:exist "([^"]+)"|defined (\w+)) (.+)', line):
+                if (exists(m[2]) if m[2] else m[3] in flags) != bool(m[1]):
+                    if jump := re.fullmatch(r'goto (\w+)', m[4]):
+                        i = labels[jump[1]]
+                    else:
+                        errorlevel = run(m[4])
+            elif m := re.fullmatch(r'(.+) (\|\||&&) goto (\w+)', line):
+                errorlevel = run(m[1])
+                if (errorlevel != 0) == (m[2] == '||'):
+                    i = labels[m[3]]
+            else:
+                errorlevel = run(line)
+        return ran, 0
+
+    def index(self, ran, text):
+        found = [n for n, command in enumerate(ran) if text in command]
+        self.assertTrue(found, f"{text!r} wasn't run")
+        return found[0]
+
+    def assert_not_run(self, ran, *texts):
+        for text in texts:
+            self.assertFalse([c for c in ran if text in c], f"{text!r} was run")
+
+    # What each step looks like in the script.
+    INTERNAL_ASIDE = r'ren "%~3\_internal" _internal.old'
+    EXE_ASIDE = r'ren "%~3\%~5" "%~5.old"'
+    COPY_INTERNAL = r'robocopy "%~2\_internal" "%~3\_internal"'
+    COPY_PROFILES = r'robocopy "%~2\profiles"'
+    COPY_FILES = r'robocopy "%~2" "%~3"'
+    PUT_BACK_INTERNAL = r'ren "%~3\_internal.old" _internal'
+    PUT_BACK_EXE = r'ren "%~3\%~5.old" "%~5"'
+    PUT_BACK_RULES = r'move /y "%~3\rules.json.old" "%~3\rules.json"'
+    PUT_BACK_PROFILES = r'ren "%~3\profiles.old" profiles'
+    DELETE_OLD = r'rmdir /s /q "%~3\_internal.old"'
+    START = r'start "" "%~3\%~5"'
+    DELETE_DOWNLOAD = r'rmdir /s /q "%~4"'
+
+    def test_every_robocopy_is_checked(self):
+        lines = [line.strip() for line in self.SCRIPT.splitlines()]
+        copies = [n for n, line in enumerate(lines) if line.startswith('robocopy ')]
+        self.assertEqual(len(copies), 4)  # profiles aside, _internal, profiles, the other files
+        for n in copies:
+            self.assertEqual(lines[n + 1], 'if errorlevel 8 goto restore', lines[n])
+
+    def test_waits_for_the_app_and_swaps_with_the_old_version_aside(self):
+        ran, code = self.walk()
+        self.assertEqual(code, 0)
+        self.assertIn('tasklist /FI "PID eq %~1"', ran[0])
+        order = [self.index(ran, text) for text in (
+            'tasklist', self.INTERNAL_ASIDE, self.EXE_ASIDE, r'copy /y "%~3\rules.json" "%~3\rules.json.old"',
+            r'ren "%~3\profiles" profiles.old', self.COPY_INTERNAL, self.COPY_PROFILES, self.COPY_FILES,
+            self.DELETE_OLD, r'del /f /q "%~3\%~5.old"', r'rmdir /s /q "%~3\profiles.old"', self.START,
+            self.DELETE_DOWNLOAD)]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('/MIR', ran[self.index(ran, self.COPY_INTERNAL)])
+        self.assertIn('/XF settings.json matches.csv', ran[self.index(ran, self.COPY_FILES)])
+        self.assert_not_run(ran, self.PUT_BACK_INTERNAL, self.PUT_BACK_EXE, self.PUT_BACK_RULES)
+        self.assertEqual(sum(self.START in c for c in ran), 1)
+
+    def test_waits_a_minute_then_changes_nothing_if_the_app_is_still_open(self):
+        ran, code = self.walk(alive=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(sum('tasklist' in c for c in ran), 60)
+        self.assert_not_run(ran, 'ren ', 'robocopy', 'copy ', 'del ', 'rmdir', 'move ', 'start ')
+
+    def test_robocopy_codes_below_8_are_success(self):
+        for code in range(1, 8):  # 1 = files copied, 2 = extra files, ...
+            ran, exit_code = self.walk(codes={self.COPY_INTERNAL: code, self.COPY_FILES: code})
+            self.assertEqual(exit_code, 0, code)
+            self.assert_not_run(ran, self.PUT_BACK_INTERNAL)
+
+    def test_failed_copy_puts_the_old_version_back(self):
+        for failing in (self.COPY_INTERNAL, self.COPY_PROFILES, self.COPY_FILES):
+            for code in (8, 16):
+                with self.subTest(failing=failing, code=code):
+                    ran, exit_code = self.walk(codes={failing: code})
+                    self.assertEqual(exit_code, 1)
+                    failed_at = self.index(ran, failing)
+                    order = [self.index(ran, text) for text in (
+                        r'rmdir /s /q "%~3\_internal"', self.PUT_BACK_INTERNAL, r'del /f /q "%~3\%~5"',
+                        self.PUT_BACK_EXE, self.PUT_BACK_RULES, r'rmdir /s /q "%~3\profiles"',
+                        self.PUT_BACK_PROFILES, self.START)]
+                    self.assertEqual(order, sorted(order))
+                    self.assertGreater(order[0], failed_at)
+                    self.assertEqual(ran[-1], self.START)  # the old version starts again...
+                    self.assert_not_run(ran, self.DELETE_OLD, self.DELETE_DOWNLOAD)  # ...and the download stays
+                    self.assertEqual(sum('robocopy "%~2' in c for c in ran),  # nothing copied after the failure
+                                     1 + [self.COPY_INTERNAL, self.COPY_PROFILES, self.COPY_FILES].index(failing))
+
+    def test_old_version_that_cant_be_put_aside_is_started_again(self):
+        ran, code = self.walk(codes={self.INTERNAL_ASIDE: 1})
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(self.INTERNAL_ASIDE in c for c in ran), 10)  # retried for ~10 s
+        self.assert_not_run(ran, 'robocopy', self.PUT_BACK_INTERNAL, self.DELETE_DOWNLOAD)
+        self.assertEqual(ran[-1], self.START)
+
+    def test_only_what_was_put_aside_is_put_back(self):
+        ran, code = self.walk(codes={self.EXE_ASIDE: 1})
+        self.assertEqual(code, 1)
+        self.index(ran, self.PUT_BACK_INTERNAL)
+        self.assert_not_run(ran, 'robocopy', self.PUT_BACK_EXE, self.PUT_BACK_RULES, self.PUT_BACK_PROFILES)
+        self.assertEqual(ran[-1], self.START)
+
+    def test_putting_back_is_retried(self):
+        ran, code = self.walk(codes={self.COPY_INTERNAL: 8, self.PUT_BACK_INTERNAL: 1})
+        self.assertEqual((code, sum(self.PUT_BACK_INTERNAL in c for c in ran)), (1, 10))
+        self.assertEqual(ran[-1], self.START)
+
+    def test_left_over_old_copies_that_cant_be_deleted_change_nothing(self):
+        ran, code = self.walk(exists=lambda path: True)
+        self.assertEqual(code, 1)
+        self.assert_not_run(ran, 'ren ', 'robocopy', self.DELETE_DOWNLOAD)
+        self.assertEqual(ran[-1], self.START)
+
+    def test_without_an_exe_profiles_or_rules_only_internal_is_put_aside(self):
+        ran, code = self.walk(exists=lambda path: '.old' not in path and '%~2' not in path
+                              and not path.endswith(('%~5', 'rules.json', 'profiles\\')))
+        self.assertEqual(code, 0)
+        self.assert_not_run(ran, self.EXE_ASIDE, 'rules.json.old', 'profiles.old', self.COPY_PROFILES)
+        self.index(ran, self.COPY_INTERNAL)
+        self.index(ran, self.DELETE_OLD)
 
 
 @unittest.skipUnless(sys.platform == 'win32', "needs cmd and robocopy")

@@ -234,6 +234,51 @@ class UpdateChip(unittest.TestCase):
         self.dialogs.showerror.assert_called_once()
         self.apply.assert_not_called()
 
+    def test_unexpected_download_error_ends_retryable(self):
+        self.download.side_effect = KeyError('url')  # not one of the expected OSError/ValueError
+        with patch('builtins.print') as log:
+            self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.assertEqual(self.app.updates.state, app.updater.AVAILABLE)  # not stuck on "Downloading…"
+        self.assertEqual(self.chip(), "⬆ Update to 1.3.2")
+        self.assertIn("Couldn't download the update: Unexpected error (KeyError: 'url')",
+                      [c.args[0] for c in log.call_args_list])
+        self.assertFalse(self.dialogs.showerror.called)  # the app started it: quiet
+        self.app.offer_update()  # a click retries, and says what went wrong
+        self.assertEqual(self.download.call_count, 2)
+        self.dialogs.showerror.assert_called_once()
+        self.assertIn("KeyError", self.dialogs.showerror.call_args.args[1])
+        self.assertEqual(self.app.updates.state, app.updater.AVAILABLE)
+        self.download.side_effect = None
+        self.app.offer_update()  # and the next click works
+        self.apply.assert_called_once_with('work')
+
+    def test_unexpected_install_error_ends_retryable(self):
+        self.apply.side_effect = RuntimeError("boom")
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        with patch.object(app.updater, 'downloaded', return_value='work'):
+            self.app.offer_update()
+        self.assertEqual(self.app.updates.state, app.updater.READY)
+        self.assertEqual(self.chip(), "⬆ Restart to update to 1.3.2")
+        self.dialogs.showerror.assert_called_once()  # a click: loud
+        self.app.on_close.assert_not_called()  # the app stays open
+        with patch.object(app.updater, 'downloaded', return_value=None):  # the download is gone meanwhile
+            self.app.offer_update()
+        self.assertEqual(self.app.updates.state, app.updater.AVAILABLE)
+        self.apply.side_effect = None
+        self.app.offer_update()  # downloads again, then installs
+        self.assertEqual(self.download.call_count, 2)
+        self.apply.assert_called_with('work')
+        self.app.on_close.assert_called_once()
+
+    def test_unexpected_check_error_is_logged(self):
+        with (patch.object(app.updater, 'check', side_effect=TypeError("bad reply")),
+              patch('builtins.print') as log):
+            self.app.check_for_update(manual=True)
+        self.app.version_label.configure.assert_called_with(text="Couldn't check")
+        self.dialogs.showwarning.assert_called_once()
+        self.assertIn("Couldn't check for updates: Unexpected error (TypeError: bad reply)",
+                      [c.args[0] for c in log.call_args_list])
+
     def test_source_runs_never_download(self):
         self.app.updates = app.updater.UpdateFlow(auto_download=False)
         self.app.update_checked(dict(self.UPDATE), None, manual=False)
