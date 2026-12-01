@@ -77,7 +77,7 @@ class Schema(TempDb):
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         conn.close()
         self.assertEqual(version, local_db.SCHEMA_VERSION)
-        self.assertEqual(tables, {'matches', 'skill_history', 'identity', 'sessions'})
+        self.assertEqual(tables, {'matches', 'skill_history', 'identity', 'sessions', 'meta'})
         self.assertEqual(len(local_db.matches()), 2)
 
     def test_a_version_1_database_gets_sessions_and_keeps_its_matches(self):
@@ -91,8 +91,33 @@ class Schema(TempDb):
         self.assertEqual([m['id'] for m in local_db.matches()], ['m1'])
         self.assertEqual(len(local_db.sessions()), 1)
         conn = sqlite3.connect(self.db)
-        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], local_db.SCHEMA_VERSION)
         conn.close()
+
+    def test_a_version_2_database_gets_the_meta_table_and_keeps_its_rows(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)  # as the app before import times left it
+        local_db._run(conn, local_db.SCHEMA)
+        local_db._run(conn, local_db.SESSIONS_SCHEMA)
+        conn.execute('PRAGMA user_version = 2')
+        conn.execute("INSERT INTO skill_history (game, start, end, skill) VALUES ('cod.exe', 1000, 1600, -120)")
+        conn.execute("INSERT INTO sessions (id, started_at, ended_at) VALUES ('s1', 1000, 2000)")
+        conn.close()
+        self.assertIsNone(local_db.skill_imported_at())  # never recorded, though there are export rows
+        self.assertEqual([r['skill'] for r in local_db.skill_rows('cod.exe')], [-120])
+        self.assertEqual([s['id'] for s in local_db.sessions()], ['s1'])
+        local_db.set_skill_imported(5000.0)
+        self.assertEqual(local_db.skill_imported_at(), 5000.0)
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+        conn.close()
+
+    def test_import_time_is_kept_and_replaced(self):
+        self.assertIsNone(local_db.skill_imported_at())
+        local_db.set_skill_imported(1700000000.5)
+        local_db._ready.discard(self.db)  # as if the app started again
+        self.assertEqual(local_db.skill_imported_at(), 1700000000.5)
+        local_db.set_skill_imported(1700600000)
+        self.assertEqual(local_db.skill_imported_at(), 1700600000.0)
 
     def test_no_wal_files_next_to_the_database(self):
         for i in range(5):

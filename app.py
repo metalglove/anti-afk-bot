@@ -183,6 +183,25 @@ def skill_import_message(report):
     return "\n".join(lines) or "The export has no multiplayer matches."
 
 
+SKILL_REIMPORT_DAYS = 7  # an export stops at the day it was made, so ask for a new one after a week
+SKILL_REIMPORT = "Request your data from Activision again and import the new zip to keep your rating up to date."
+
+
+def skill_export_reminder(last_import, now, has_history=False):
+    """The line about the last import on the Skill rating page, as (text, is_reminder).
+    A reminder once SKILL_REIMPORT_DAYS have passed, a quiet note before that, and no line
+    when nothing was imported (the page already asks for an export). has_history: there
+    are export rows from before the app recorded when it imported them."""
+    if last_import is None:
+        return (SKILL_REIMPORT, True) if has_history else (None, False)
+    days = max(0, int((now - last_import) // 86400))
+    if days >= SKILL_REIMPORT_DAYS:
+        return f"You last imported an export {days} days ago. {SKILL_REIMPORT}", True
+    if days == 0:
+        return "Last imported less than a day ago.", False
+    return f"Last imported {days} day{'s' if days != 1 else ''} ago.", False
+
+
 def skill_trend_text(trend):
     """The slope over the last matches, as words."""
     if trend is None:
@@ -456,6 +475,7 @@ class Pages:
         container.grid_columnconfigure(0, weight=1)
         container.grid_rowconfigure(0, weight=1)
         self.frames, self.buttons, self.current = {}, {}, None
+        self.on_show = None  # called with a page's name whenever it's shown
         for i, name in enumerate(names):
             frame = ctk.CTkFrame(container, fg_color='transparent')
             frame.grid(row=0, column=0, sticky='nswe')
@@ -476,6 +496,8 @@ class Pages:
                 button.configure(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color='white')
             else:
                 button.configure(fg_color='transparent', hover_color=NEUTRAL, text_color=MUTED)
+        if self.on_show:
+            self.on_show(name)
 
     def get(self):
         return self.current
@@ -570,6 +592,11 @@ class App:
         self.build_skill(self.tabs.tab("Skill rating"))
         self.build_screens(self.tabs.tab("Screens"))
         self.build_settings(self.tabs.tab("Settings"))
+        self.tabs.on_show = self.page_shown
+
+    def page_shown(self, name):
+        if name == "Skill rating":
+            self.refresh_skill_reminder()  # the app may have been open for days
 
     def build_dashboard(self, tab):
         tab.grid_columnconfigure(0, weight=3, uniform='dash')
@@ -734,16 +761,20 @@ class App:
         ctk.CTkLabel(box, text="Request a copy of your data from Activision; they email you a zip. Choose that zip "
                                "here. It's read on this computer: the app keeps only each match's time, skill "
                                "rating, mode, map and result. With sharing on, it sends only the skill rating of "
-                               "matches the leaderboard already has.",
+                               "matches the leaderboard already has. An export only has matches up to the day it "
+                               "was made, so request a new one every week or so.",
                      text_color=MUTED, anchor='w', justify='left', wraplength=760,
                      font=ctk.CTkFont(FONT, 13)).grid(row=1, column=0, sticky='w', padx=20)
         self.skill_btn = ctk.CTkButton(box, text="Choose export…", width=150, height=36, corner_radius=9,
                                        fg_color=ACCENT, hover_color=ACCENT_HOVER,
                                        font=ctk.CTkFont(FONT, 14, 'bold'), command=self.choose_export)
         self.skill_btn.grid(row=0, column=1, rowspan=2, padx=20, pady=14)
+        self.skill_reminder = ctk.CTkLabel(box, text="", text_color=MUTED, anchor='w', justify='left',
+                                           wraplength=900, font=ctk.CTkFont(FONT, 13))
+        self.skill_reminder.grid(row=2, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 0))
         self.skill_status = ctk.CTkLabel(box, text="", text_color=TEXT, anchor='w', justify='left',
                                          wraplength=900, font=ctk.CTkFont(FONT, 13))
-        self.skill_status.grid(row=2, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 14))
+        self.skill_status.grid(row=3, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 14))
 
         # Rating and advice for one game.
         overview = card(tab)
@@ -819,7 +850,17 @@ class App:
         if ok:
             self.refresh_skill()
 
+    def refresh_skill_reminder(self):
+        text, reminder = skill_export_reminder(skill_import.last_import(), time.time(),
+                                               has_history=bool(skill_import.games()))
+        if text is None:
+            self.skill_reminder.grid_remove()
+        else:
+            self.skill_reminder.configure(text=text, text_color=WARN if reminder else MUTED)
+            self.skill_reminder.grid()
+
     def refresh_skill(self):
+        self.refresh_skill_reminder()
         games = {bot.GAME_NAMES.get(g, g): g for g in skill_import.games()}
         if not games:
             self.skill_game.configure(values=["No export yet"], state='disabled')

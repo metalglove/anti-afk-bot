@@ -16,6 +16,7 @@ import io
 import math
 import os
 import threading
+import time
 import zipfile
 from html.parser import HTMLParser
 from typing import NamedTuple, Optional
@@ -257,6 +258,7 @@ def import_export(path):
             report['games'][game] = {'matches': len(matches), 'new': new,
                                      'latest_skill': rows[-1]['skill'] if rows else None,
                                      'matched_lobbies': len(matched)}
+        local_db.set_skill_imported(time.time())
 
     if unsent and _sharing_on():
         try:
@@ -280,6 +282,11 @@ def import_export(path):
 def games():
     """Game ids that have a skill history."""
     return local_db.skill_games()
+
+
+def last_import():
+    """When an export was last imported (unix seconds), or None."""
+    return local_db.skill_imported_at()
 
 
 def _percentile(values, p):

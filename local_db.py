@@ -49,7 +49,7 @@ CSV_FILE = os.path.join(APP_DIR, 'matches.csv')  # where older versions wrote it
 DEFAULT_GAME = 'cod.exe'      # matches.csv rows from before games were recorded were MW4
 CSV_TIME_FORMAT = '%Y-%m-%d %H:%M'  # local time, as matches.csv wrote it
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id          TEXT PRIMARY KEY,           -- uuid4; also the lobby id on the server
@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_share ON sessions (share_state, server, started_at);
 """
+# Version 3: single values, such as when the data export was last imported.
+META_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value                                   -- no type: keeps what was stored
+);
+"""
+SKILL_IMPORTED_AT = 'skill_imported_at'     # unix seconds of the last successful export import
 MATCH_COLUMNS = ('id', 'game', 'started_at', 'duration_s', 'result', 'precise', 'players', 'team_scores',
                  'final_read', 'share_state', 'server', 'shared_at', 'attempts', 'skill', 'skill_sent')
 SKILL_COLUMNS = ('game', 'start', 'end', 'skill', 'mode', 'map', 'outcome', 'score', 'kills', 'deaths')
@@ -148,6 +156,8 @@ def _migrate(conn):
         _run(conn, SCHEMA)
     if version < 2:
         _run(conn, SESSIONS_SCHEMA)
+    if version < 3:
+        _run(conn, META_SCHEMA)
     if version < SCHEMA_VERSION:
         conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
@@ -450,6 +460,20 @@ def add_skill_rows(game, rows):
                          [(game, *(value(r, key) for key in SKILL_COLUMNS[1:])) for r in rows])
         after = conn.execute('SELECT count(*) FROM skill_history WHERE game = ?', (game,)).fetchone()[0]
     return after - before
+
+
+def set_skill_imported(at):
+    """Remember when an export was imported (unix seconds)."""
+    with transaction() as conn:
+        conn.execute("""INSERT INTO meta (key, value) VALUES (?, ?)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value""", (SKILL_IMPORTED_AT, float(at)))
+
+
+def skill_imported_at():
+    """When an export was last imported (unix seconds), or None if never since this was recorded."""
+    with transaction(write=False) as conn:
+        row = conn.execute('SELECT value FROM meta WHERE key = ?', (SKILL_IMPORTED_AT,)).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
 
 
 def skill_rows(game):

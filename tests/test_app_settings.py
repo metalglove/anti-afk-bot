@@ -140,6 +140,21 @@ class SkillPage(unittest.TestCase):
         self.assertEqual(app.skill_import_message({'games': {}, 'sent': 0, 'send_error': None}),
                          "The export has no multiplayer matches.")
 
+    def test_reimport_reminder(self):
+        day, now = 86400, 1800000000.0
+        advice = ("Request your data from Activision again and import the new zip to keep your rating "
+                  "up to date.")
+        self.assertEqual(app.skill_export_reminder(None, now), (None, False))  # the page asks for one already
+        self.assertEqual(app.skill_export_reminder(None, now, has_history=True), (advice, True))
+        self.assertEqual(app.skill_export_reminder(now - 3600, now), ("Last imported less than a day ago.", False))
+        self.assertEqual(app.skill_export_reminder(now + 3600, now), ("Last imported less than a day ago.", False))
+        self.assertEqual(app.skill_export_reminder(now - day, now), ("Last imported 1 day ago.", False))
+        self.assertEqual(app.skill_export_reminder(now - 7 * day + 1, now), ("Last imported 6 days ago.", False))
+        self.assertEqual(app.skill_export_reminder(now - 7 * day, now),
+                         (f"You last imported an export 7 days ago. {advice}", True))
+        self.assertEqual(app.skill_export_reminder(now - 30.5 * day, now, has_history=True),
+                         (f"You last imported an export 30 days ago. {advice}", True))
+
     def test_every_recommendation_has_advice(self):
         self.assertEqual(set(app.SKILL_ADVICE), {'play', 'afk', 'keep'})
 

@@ -193,6 +193,20 @@ class Import(TempDir):
         self.assertEqual((report['sent'], self.lobby_skills()), (0, []))
         self.assertEqual(report['games']['cod.exe']['matched_lobbies'], 1)
 
+    def test_an_import_records_when_it_happened(self):
+        self.assertIsNone(skill_import.last_import())
+        with patch.object(skill_import.time, 'time', return_value=1800000000.0):
+            skill_import.import_export(self.write('report.html', EXPORT))
+        self.assertEqual(skill_import.last_import(), 1800000000.0)
+        with patch.object(skill_import.time, 'time', return_value=1800700000.0):
+            skill_import.import_export(self.write('report.html', EXPORT))  # nothing new is still an import
+        self.assertEqual(skill_import.last_import(), 1800700000.0)
+
+    def test_an_unreadable_export_records_nothing(self):
+        with self.assertRaises(ValueError):
+            skill_import.import_export(self.write('other.html', '<html><body><p>Nothing here</p></body></html>'))
+        self.assertIsNone(skill_import.last_import())
+
     def test_a_second_import_adds_nothing_and_resends_nothing(self):
         self.sharing()
         path = self.write('report.html', EXPORT)
