@@ -224,6 +224,35 @@ class UpdateChip(unittest.TestCase):
         self.stop.assert_called_once()
         self.apply.assert_called_once_with('work')
 
+    def test_the_bot_keeps_running_while_the_update_downloads(self):
+        # The automatic download failed; the bot runs; the user clicks "Update to" and says yes.
+        self.running = True
+        self.download.side_effect = OSError("offline")
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.dialogs.askyesno.return_value = True
+        self.app.offer_update()  # the download fails again
+        self.stop.assert_not_called()  # so the bot wasn't stopped for nothing
+        self.apply.assert_not_called()
+        self.download.side_effect = None
+        self.app.offer_update()  # this time it downloads: stop the bot (they agreed), then install
+        self.stop.assert_called_once()
+        self.apply.assert_called_once_with('work')
+
+    def test_a_bot_started_after_the_click_isnt_stopped(self):
+        # The click came while the bot was stopped (no question); the user started it meanwhile.
+        self.download.side_effect = OSError("offline")
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+
+        def download_while_the_bot_starts(update, progress=None):
+            self.running = True
+            return 'work'
+        self.download.side_effect = download_while_the_bot_starts
+        self.app.offer_update()
+        self.assertFalse(self.dialogs.askyesno.called)  # no question: the bot wasn't running then
+        self.stop.assert_not_called()  # they never agreed to stop it
+        self.apply.assert_not_called()
+        self.assertEqual(self.chip(), "⬆ Restart to update to 1.3.2")
+
     def test_failed_download_shows_the_update_chip_without_a_dialog(self):
         self.download.side_effect = OSError("offline")
         self.app.update_checked(dict(self.UPDATE), None, manual=False)

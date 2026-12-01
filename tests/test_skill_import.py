@@ -234,6 +234,15 @@ class Import(TempDir):
         report = skill_import.import_export(path)
         self.assertEqual((report['games']['cod.exe']['new'], report['sent'], len(self.lobby_skills())), (0, 0, 1))
 
+    def test_an_import_sends_one_request_and_leaves_the_rest_to_the_uploader(self):
+        # So a big import doesn't hold the uploader (matches, sessions) up while it sends.
+        self.sharing()
+        with patch.object(stats_client, 'send_pending_skills', return_value=(1, None)) as send:
+            report = skill_import.import_export(self.write('report.html', EXPORT))
+        send.assert_called_once_with(max_batches=1)
+        self.assertEqual(report['sent'], 1)
+        self.assertTrue(stats_client._wake.is_set())
+
     def test_busy_server_leaves_skills_to_the_uploader(self):
         self.sharing()
         path = self.write('report.html', EXPORT)
@@ -341,6 +350,14 @@ class SharedLog(TempDir):
             self.assertEqual(stats_client.send_pending_skills(), (7, None))
         self.assertEqual(stats_client.pending_skill_count(), 0)
         self.assertIn('too long', printed.call_args.args[0])
+
+    def test_a_server_refusing_every_skill_request_drops_none(self):
+        self.shared_with_skills(8)
+        refusal = stats_client.ServerError(413, 'too_large')
+        with patch.object(stats_client, 'request', side_effect=refusal), patch('builtins.print'):
+            sent, error = stats_client.send_pending_skills()
+        self.assertEqual((sent, error.status), (0, 413))
+        self.assertEqual(stats_client.pending_skill_count(), 8)  # all still wait for a working server
 
 
 class Summary(TempDir):

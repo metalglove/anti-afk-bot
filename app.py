@@ -15,7 +15,6 @@ import tempfile
 import threading
 import time
 import webbrowser
-import zipfile
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
@@ -622,6 +621,8 @@ class App:
             bot.migrate_history()
         except OSError as e:
             print(f"Couldn't update match history: {e}")
+        # Before the bot can start a session of this run (sharing may start later, after the notice).
+        stats_client.close_unfinished_sessions()
 
         saved = read_settings_file()
         settings = {**load_settings(saved), **load_sharing(saved)}
@@ -1430,28 +1431,32 @@ class App:
                         "downloads first; the app then closes and opens again by itself.")
         else:
             return
-        question += (" The bot stops." if running else "") + " Your settings and match history are kept."
+        question += (" The bot stops when it installs." if running else "") + " Your settings and match history are kept."
         if messagebox.askyesno("Update Anti-AFK", question):
-            self.start_install()
+            self.start_install(may_stop_bot=running)
 
     def offer_update(self):
         """A click on the update chip: update now (or as soon as it's downloaded). Asks first
-        only when the bot is running, since updating stops it."""
+        only when the bot is running, since installing stops it."""
         if not self.updates.can_update():
             return
-        if self.updates.needs_confirmation(bot.is_started()):
+        running = bot.is_started()
+        if self.updates.needs_confirmation(running):
             if not messagebox.askyesno("Update Anti-AFK",
                                        f"The bot is running. Stop it and update to {self.updates.update['version']}?"
-                                       "\n\nThe app closes and opens again by itself in a few seconds. Your "
-                                       "settings and match history are kept."):
+                                       "\n\nIt keeps running until the update is downloaded. The app then closes "
+                                       "and opens again by itself in a few seconds. Your settings and match "
+                                       "history are kept."):
                 return
-        self.start_install()
+        self.start_install(may_stop_bot=running)
 
-    def start_install(self):
+    def start_install(self, may_stop_bot=False):
+        """Update now, or as soon as the download is done. may_stop_bot: the user agreed to stop
+        the running bot for it. The bot keeps running until the update actually installs, so a
+        download that fails doesn't leave it stopped."""
         if not self.updates.can_update():
             return
-        if bot.is_started():
-            bot.stop()
+        self.update_may_stop_bot = may_stop_bot
         action = self.updates.request_install()
         if action == 'install':
             self.install_update()
@@ -1495,14 +1500,19 @@ class App:
                 messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also "
                                                  f"download it yourself from {updater.RELEASES_PAGE}")
             return
-        if self.updates.download_done(work, bot_running=bot.is_started()):
+        # Install now only if the user asked, and the bot isn't running or they agreed to stop it.
+        running = bot.is_started() and not getattr(self, 'update_may_stop_bot', False)
+        if self.updates.download_done(work, bot_running=running):
             self.install_update()
         else:
             print(f"Version {version} is downloaded. Click \"Restart to update\" at the top to install it.")
         self.show_update()
 
     def install_update(self):
-        """Start the swap script and close; the new version opens by itself."""
+        """Start the swap script and close; the new version opens by itself. Only reached after
+        the user asked to update (and agreed to stop the bot if it runs)."""
+        if bot.is_started():
+            bot.stop()
         try:
             updater.apply(self.updates.work)
         except Exception as e:  # anything: the chip must never stay on "Updating…"

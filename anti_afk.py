@@ -1049,13 +1049,23 @@ def ocr_region(image, box, header_height):
             for text, (x0, y0, x1, y1), _ in ocr_boxes(crop)]
 
 
+STROKES = set('lI|1!')  # what a column divider or a speck is read as
+
+
+def name_part(piece):
+    """Whether a piece at either end of a line can be part of the name: it has a letter, and
+    isn't just a stroke or two ('l', 'I', '|1'), which is how a divider or a speck reads."""
+    return any(ch.isalpha() for ch in piece) and not (len(piece) <= 2 and set(piece) <= STROKES)
+
+
 def column_rows(items, table, size, config, screen_rules=None):
     """The names in one name column with their rows' y, top to bottom: [(name, y)].
     items: [(text, (x, y))] read from the column; the table ends at the first bigger gap
     between rows. The column holds only names, so a line is one name, but OCR can split a
     widely spaced name ('[ABC]D O O M') into pieces: they're put together left to right,
-    without the pieces at either end that have no letter (an icon read as '4)'). Only when
-    that isn't a name are the pieces tried one by one."""
+    without the pieces at either end that have no letter (an icon read as '4)') or are just a
+    stroke or two (a divider read as 'l'). Only when that isn't a name are the pieces tried
+    one by one."""
     height = size[1]
     ignore = roster_ignore(config, screen_rules)
     same_line = 0.5 * table['header_height']
@@ -1073,9 +1083,9 @@ def column_rows(items, table, size, config, screen_rules=None):
         last = y
         pieces = [' '.join(text.split()) for text, _, _ in sorted(line, key=lambda item: item[1])]
         start, end = 0, len(pieces)
-        while start < end and not any(ch.isalpha() for ch in pieces[start]):
+        while start < end and not name_part(pieces[start]):
             start += 1
-        while end > start and not any(ch.isalpha() for ch in pieces[end - 1]):
+        while end > start and not name_part(pieces[end - 1]):
             end -= 1
         joined, previous = '', ''
         for piece in (piece for piece in pieces[start:end] if piece):

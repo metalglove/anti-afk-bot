@@ -412,6 +412,15 @@ class Uploader(TempFiles):
         [row] = local_db.sessions()
         self.assertEqual((row['open'], row['share_state']), (0, 'queued'))
 
+    def test_unfinished_sessions_are_closed_at_app_start_not_when_sharing_starts(self):
+        local_db.start_session(time.time() - 7200)  # left open by a crash
+        with patch('builtins.print'):
+            self.assertEqual(stats_client.close_unfinished_sessions(), 1)
+        current = local_db.start_session(time.time())  # the user pressed Start before sharing started
+        with patch.object(stats_client.threading, 'Thread'), patch.object(stats_client, 'queue_backlog'):
+            stats_client.start()  # e.g. after the first-start notice was closed
+        self.assertEqual({s['id']: s['open'] for s in local_db.sessions()}[current], 1)  # still running
+
     def test_batch_results_map_to_share_states(self):
         self.identity()
         ids = [local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory') for i in range(4)]
@@ -506,9 +515,30 @@ class Uploader(TempFiles):
             with self.assertRaises(stats_client.ServerError):
                 for _ in range(100):
                     self.clock.advance(stats_client.step())
-        skipped = sum(m['share_state'] == 'skipped' for m in local_db.matches())
-        self.assertEqual(skipped, stats_client.MAX_REFUSED_IN_A_ROW)
-        self.assertEqual(stats_client.queued(), 20 - skipped)  # the run loop backs off; the rest wait
+        # It took nothing, so it's at fault, not the matches: none is skipped, all wait.
+        self.assertEqual(sum(m['share_state'] == 'skipped' for m in local_db.matches()), 0)
+        self.assertEqual(stats_client.queued(), 20)
+
+    def test_refused_matches_are_only_skipped_once_the_server_took_others(self):
+        self.identity()
+        ids = [local_db.add_match('cod.exe', 1700000000.0 + i * 700, 600, 'victory') for i in range(8)]
+        for match_id in ids:
+            local_db.queue_match(match_id, SERVER)
+        bad = {ids[0], ids[7]}  # the newest and the oldest: the first and last halves to go
+
+        def fake(method, path, body=None, identity=None, timeout=None):
+            if any(item['id'] in bad for item in body['lobbies']):
+                raise stats_client.ServerError(422, 'invalid', 'bad value')
+            return batch_reply(body)
+
+        with patch.object(stats_client, 'request', side_effect=fake), patch('builtins.print'):
+            for _ in range(30):
+                if not stats_client.queued():
+                    break
+                self.clock.advance(stats_client.step())
+        states = {m['id']: m['share_state'] for m in local_db.matches()}
+        self.assertEqual({i for i, state in states.items() if state == 'skipped'}, bad)
+        self.assertEqual({i for i, state in states.items() if state == 'sent'}, set(ids) - bad)
 
     def test_a_match_without_a_result_stays_queued(self):
         self.identity()

@@ -239,7 +239,8 @@ def _sharing_on():
 def import_export(path):
     """Read an export, add it to afk.db and match it to the matches the bot recorded. The
     skill of the matches the leaderboard has (now or once it gets them) waits in afk.db for
-    the uploader; when sharing is on, a first try sends them right away. Blocking.
+    the uploader; when sharing is on, a first request (up to stats_client.SKILL_BATCH) goes
+    right away. Blocking.
     report['sent']: how many were sent now; report['pending']: how many still wait."""
     export = load_export(path)
     report = {'games': {}, 'sent': 0, 'send_error': None, 'pending': 0}
@@ -255,7 +256,8 @@ def import_export(path):
         local_db.set_skill_imported(time.time())
 
     if _sharing_on() and stats_client.pending_skill_count():
-        sent, error = stats_client.send_pending_skills()
+        # One request right away; the uploader sends the rest, so this doesn't hold it up.
+        sent, error = stats_client.send_pending_skills(max_batches=1)
         report['sent'] = sent
         if error is not None and error.status == 429:
             minutes = max(1, round((error.retry_after or 600) / 60))

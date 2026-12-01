@@ -53,7 +53,7 @@ BATCH_GAP = 60              # seconds between upload requests (the server takes 
 DAILY_LIMIT = 480           # matches the server takes per identity in 24 hours
 IDLE = 3600                 # seconds to sleep when nothing waits (a new match wakes the uploader)
 REFUSED = (400, 413, 422)   # the server refused a whole request: something in it is bad
-MAX_REFUSED_IN_A_ROW = 5    # more single items refused than this, with no success between: the server's at fault
+MAX_REFUSED_IN_A_ROW = 5    # more single items refused than this, with nothing taken: the server's at fault
 TIMEOUT = 20
 RETRY_MIN, RETRY_MAX = 60, 1800
 HEARTBEAT_INTERVAL = 30     # seconds between heartbeats (the server may ask for another interval)
@@ -71,9 +71,10 @@ status = {'state': 'off', 'message': '', 'display_name': None, 'queued': 0, 'sen
 _not_before = {}
 _clock = time.monotonic      # a change of the computer's clock can't stretch or skip a wait
 # Match ids to send next after the server refused a whole batch (halves, the next one last),
-# and how many single items it refused since it last took a request (per kind).
+# and while those halves go: the single matches it refused, and whether it took any half. Only
+# when it took others are the refused ones skipped; if it took none, the server's at fault.
 _split = []
-_refused = {'lobbies': 0, 'skills': 0}
+_splitting = {'active': False, 'ids': [], 'error': None, 'taken': False}
 _skills_lock = threading.Lock()  # the uploader and an import send pending skills one at a time
 
 
@@ -262,20 +263,34 @@ def send_pending_skills(identity=None, max_batches=None):
             items = local_db.pending_skills(SERVER_URL, limit=SKILL_BATCH)
             if not items:
                 break
+            refused = {'ids': [], 'error': None, 'taken': False}
             try:
-                _post_skills(identity, items, tally)
+                _post_skills(identity, items, tally, refused)
             except ServerError as e:
                 if e.status == 429:
                     _hold('skills', max(30, e.retry_after or 600))
                 return tally['sent'], e
+            if refused['ids']:
+                if not refused['taken']:  # it took none of them: the server's at fault, keep them
+                    return tally['sent'], refused['error']
+                # It took the others, so these ratings are what it won't take: don't send them again.
+                local_db.mark_skill_sent(refused['ids'])
+                print(f"   The leaderboard refused {len(refused['ids'])} skill rating"
+                      f"{'s' if len(refused['ids']) != 1 else ''}, so they won't be sent: {_reason(refused['error'])}")
             batches += 1
     return tally['sent'], None
 
 
-def _post_skills(identity, items, tally):
+def _reason(error):
+    return error.message or error.error or error.status
+
+
+def _post_skills(identity, items, tally, refused):
     """Send one request of skill ratings and mark them sent. When the server refuses the
-    whole request, send each half on its own, down to the one rating it won't take, which
-    is marked so it isn't sent again."""
+    whole request, send each half on its own, down to the single ratings it won't take,
+    which are collected in refused['ids'] (the caller drops them only if the server took
+    others: refused['taken']). Raises once more than MAX_REFUSED_IN_A_ROW single ratings were
+    refused with none taken: the server refuses everything, so nothing is dropped."""
     body = {'lobbies': [{'lobby_id': item['lobby_id'], 'skill': item['skill'],
                          'mode': item.get('mode') or None, 'map': item.get('map') or None} for item in items]}
     try:
@@ -285,20 +300,19 @@ def _post_skills(identity, items, tally):
             raise
         if len(items) > 1:
             half = len(items) // 2
-            _post_skills(identity, items[:half], tally)
-            _post_skills(identity, items[half:], tally)
+            _post_skills(identity, items[:half], tally, refused)
+            _post_skills(identity, items[half:], tally, refused)
             return
-        _refused['skills'] += 1
-        if _refused['skills'] > MAX_REFUSED_IN_A_ROW:
+        refused['ids'].append(items[0]['lobby_id'])
+        refused['error'] = e
+        if not refused['taken'] and len(refused['ids']) > MAX_REFUSED_IN_A_ROW:
             raise  # it refuses everything: keep them until it takes something again
-        local_db.mark_skill_sent([items[0]['lobby_id']])
-        print(f"   The leaderboard refused a skill rating, so it won't be sent: {e.message or e.error or e.status}")
         return
     if not isinstance(reply, dict):
         raise ServerError(200, 'bad_reply', "The leaderboard sent an unexpected reply.")
     local_db.mark_skill_sent([item['lobby_id'] for item in items])
     tally['sent'] += len(items)
-    _refused['skills'] = 0
+    refused['taken'] = True
 
 
 def queue_backlog():
@@ -367,7 +381,7 @@ def reset_holds():
     """Forget what the server asked (a new identity starts afresh)."""
     _not_before.clear()
     _split.clear()
-    _refused.update(lobbies=0, skills=0)
+    _splitting.update(active=False, ids=[], error=None, taken=False)
 
 
 def _duration(seconds):
@@ -451,23 +465,44 @@ def _next_matches():
                    if m and m['share_state'] == 'queued' and m['server'] == SERVER_URL]
         if matches:
             return matches
+    if _splitting['active']:
+        _settle_refused()
     return local_db.queued_matches(SERVER_URL, limit=LOBBY_BATCH, newest_first=True)
 
 
+def _settle_refused():
+    """All halves of a refused batch went. Skip the single matches the server refused, but
+    only if it took others: then they're what it won't take. If it took none, it's the
+    server's fault: keep them all queued and back off (raises the server's error)."""
+    ids, error, taken = _splitting['ids'], _splitting['error'], _splitting['taken']
+    _splitting.update(active=False, ids=[], error=None, taken=False)
+    if not ids:
+        return
+    if not taken:
+        raise error
+    for match_id in ids:
+        local_db.mark_shared(match_id, 'skipped', SERVER_URL)
+    print(f"   The leaderboard refused {len(ids)} match{'es' if len(ids) != 1 else ''}, so "
+          f"{'they were' if len(ids) != 1 else 'it was'} skipped: {_reason(error)}")
+
+
 def _refuse(matches, error):
-    """The server refused a whole batch: send each half on its own next, down to the one match
-    it won't take, which is skipped."""
+    """The server refused a whole batch: send each half on its own next, down to the single
+    matches it won't take (skipped once the halves are done, if it took others)."""
+    if not _splitting['active']:
+        _splitting.update(active=True, ids=[], error=None, taken=False)
     if len(matches) > 1:
         half = len(matches) // 2
         _split.append([m['id'] for m in matches[half:]])
         _split.append([m['id'] for m in matches[:half]])
         return
-    _refused['lobbies'] += 1
-    if _refused['lobbies'] > MAX_REFUSED_IN_A_ROW:  # it refuses everything: keep them until it takes a batch
+    _splitting['ids'].append(matches[0]['id'])
+    _splitting['error'] = error
+    if not _splitting['taken'] and len(_splitting['ids']) > MAX_REFUSED_IN_A_ROW:
+        # It refuses everything: skip nothing, keep them queued until it takes a batch again.
         _split.clear()
+        _splitting.update(active=False, ids=[], error=None, taken=False)
         raise error
-    local_db.mark_shared(matches[0]['id'], 'skipped', SERVER_URL)
-    print(f"   The leaderboard refused a match, so it was skipped: {error.message or error.error or error.status}")
 
 
 def send_batch(identity):
@@ -495,7 +530,8 @@ def send_batch(identity):
             return 0 if status['queued'] else None
         raise  # anything else is about the whole request: back off and try again later
     _hold('lobbies', BATCH_GAP)  # the server takes one batch a minute
-    _refused['lobbies'] = 0
+    if _splitting['active']:
+        _splitting['taken'] = True
     results = _reply(reply)
     by_id = {r.get('id'): r for r in results if isinstance(r, dict)}
     later, skipped = [], []
@@ -710,14 +746,22 @@ def run_heartbeat():
         _stop.wait(1)
 
 
-def start():
-    _stop.clear()
+def close_unfinished_sessions():
+    """Close sessions a run that didn't stop normally left open (a crash, a power cut), so
+    they can be sent. Call when the app starts, before the bot can start a new session (not
+    from start(), which may run later, after the sharing notice). Returns how many."""
     try:
-        closed = local_db.close_open_sessions()  # left open by a run that didn't stop normally
-        if closed:
-            print(f"Closed {closed} session{'s' if closed != 1 else ''} the app didn't get to stop.")
+        closed = local_db.close_open_sessions()
     except local_db.sqlite3.Error as e:
         print(f"   Couldn't check for unfinished sessions: {e}")
+        return 0
+    if closed:
+        print(f"Closed {closed} session{'s' if closed != 1 else ''} the app didn't get to stop.")
+    return closed
+
+
+def start():
+    _stop.clear()
     status['queued'] = queued()
     identity = load_identity()
     status['display_name'] = identity.get('display_name')

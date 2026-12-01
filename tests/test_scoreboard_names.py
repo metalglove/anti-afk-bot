@@ -87,5 +87,14 @@ class ColumnNames(unittest.TestCase):
         self.assertEqual(self.names([('4)', (150, 120)), ('12', (220, 120))]), [])
 
 
+    def test_a_stroke_at_either_end_isnt_part_of_the_name(self):
+        # A column divider or a speck read as 'l', 'I' or '|1' must not make 'Bravo l' a new name.
+        for stroke in ('l', 'I', 'Il', '|1', '!'):
+            self.assertEqual(self.names([('Bravo', (170, 120)), (stroke, (300, 120))]), ['Bravo'], stroke)
+            self.assertEqual(self.names([(stroke, (110, 120)), ('Bravo', (170, 120))]), ['Bravo'], stroke)
+        # Longer pieces of those letters can be part of a name.
+        self.assertEqual(self.names([('Sam', (170, 120)), ('Ill', (230, 120))]), ['Sam Ill'])
+
+
 if __name__ == '__main__':
     unittest.main()
