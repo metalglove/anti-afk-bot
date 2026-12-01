@@ -1077,7 +1077,12 @@ def column_rows(items, table, size, config, screen_rules=None):
             start += 1
         while end > start and not any(ch.isalpha() for ch in pieces[end - 1]):
             end -= 1
-        joined = ' '.join(piece for piece in pieces[start:end] if piece)
+        joined, previous = '', ''
+        for piece in (piece for piece in pieces[start:end] if piece):
+            # No space after a clan tag read on its own: the game shows '[ABC]Name'.
+            tag = len(previous) >= 2 and previous[-1] == {'[': ']', '{': '}', '(': ')'}.get(previous[0])
+            joined += piece if not joined or tag else ' ' + piece
+            previous = piece
         if joined and looks_like_name(joined, ignore):
             names = [joined]
         else:

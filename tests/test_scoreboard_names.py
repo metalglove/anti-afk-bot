@@ -57,8 +57,10 @@ class ColumnNames(unittest.TestCase):
 
     def test_a_clan_tag_split_from_the_name(self):
         names = self.names([('[ABC]', (130, 120)), ('Foxtrot', (200, 120))])
-        self.assertEqual(names, ['[ABC] Foxtrot'])
-        self.assertEqual(anti_afk.roster_key(names[0]), anti_afk.roster_key('[ABC]Foxtrot'))
+        self.assertEqual(names, ['[ABC]Foxtrot'])  # as the game shows it: no space after the tag
+        self.assertEqual(self.names([('{XY}', (130, 120)), ('Name', (200, 120))]), ['{XY}Name'])
+        self.assertEqual(self.names([('[ABC]', (130, 120)), ('D', (170, 120)), ('O O M', (260, 120))]),
+                         ['[ABC]D O O M'])
 
     def test_a_two_word_name_split_in_two(self):
         self.assertEqual(self.names([('Night', (150, 120)), ('Owl', (220, 120))]), ['Night Owl'])
