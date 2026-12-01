@@ -1273,7 +1273,7 @@ class App:
         def run():
             try:
                 found, problem = updater.check(), None
-            except (OSError, ValueError) as e:
+            except Exception as e:  # anything: "Checking…" must never stay
                 found, problem = None, e
             self.root.after(0, self.update_checked, found, problem, manual)
         threading.Thread(target=run, daemon=True).start()
@@ -1281,9 +1281,10 @@ class App:
     def update_checked(self, found, problem, manual):
         if problem:
             self.version_label.configure(text="Couldn't check")
+            print(f"Couldn't check for updates: {updater.problem_text(problem)}")
             if manual:
                 messagebox.showwarning("Anti-AFK", f"Couldn't check for updates. Is the internet working?\n\n"
-                                                   f"({problem})")
+                                                   f"({updater.problem_text(problem)})")
         elif found:
             if self.updates.found(found):
                 print(f"A new version ({found['version']}) is available."
@@ -1364,7 +1365,7 @@ class App:
         def run():
             try:
                 work, problem = updater.download(update, progress), None
-            except (OSError, ValueError, zipfile.BadZipFile) as e:
+            except Exception as e:  # anything: the chip must never stay on "Downloading…"
                 work, problem = None, e
             self.root.after(0, self.update_downloaded, work, problem)
         threading.Thread(target=run, daemon=True).start()
@@ -1379,6 +1380,7 @@ class App:
         if problem:
             asked = self.updates.download_failed()
             self.show_update()
+            problem = updater.problem_text(problem)
             print(f"Couldn't download the update: {problem}")
             if asked:  # a download the app started by itself fails quietly: the chip retries
                 messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also "
@@ -1394,11 +1396,13 @@ class App:
         """Start the swap script and close; the new version opens by itself."""
         try:
             updater.apply(self.updates.work)
-        except (OSError, ValueError) as e:
-            self.updates.install_failed()
+        except Exception as e:  # anything: the chip must never stay on "Updating…"
+            # Back to "Restart to update", or to "Update to" when the download is gone.
+            self.updates.install_failed(download_kept=updater.downloaded(self.updates.update) is not None)
             self.show_update()
-            print(f"Couldn't update: {e}")
-            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{e}\n\nYou can also download it "
+            problem = updater.problem_text(e)
+            print(f"Couldn't update: {problem}")
+            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also download it "
                                              f"yourself from {updater.RELEASES_PAGE}")
             return
         print("Installing the update. The app reopens in a few seconds.")
