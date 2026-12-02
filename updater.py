@@ -21,6 +21,8 @@ import tempfile
 import urllib.request
 import zipfile
 
+import net
+
 try:
     from version import VERSION  # written by the release build
 except ImportError:
@@ -158,7 +160,7 @@ def parse_version(text):
 
 def _get(url, accept='application/vnd.github+json'):
     request = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': 'AntiAFK-updater'})
-    return urllib.request.urlopen(request, timeout=TIMEOUT)
+    return net.urlopen(request, timeout=TIMEOUT)
 
 
 def restore_bo6_profile(profiles_dir):

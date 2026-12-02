@@ -49,7 +49,7 @@ jobs:
           --hidden-import version
           --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
           --collect-all rapidocr_onnxruntime --collect-all onnxruntime
-          --collect-data customtkinter
+          --collect-data customtkinter --collect-data certifi
 
       - name: Add files next to the app
         shell: bash
