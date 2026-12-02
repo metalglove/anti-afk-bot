@@ -77,7 +77,7 @@ class Schema(TempDb):
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         conn.close()
         self.assertEqual(version, local_db.SCHEMA_VERSION)
-        self.assertEqual(tables, {'matches', 'skill_history', 'identity', 'sessions'})
+        self.assertEqual(tables, {'matches', 'skill_history', 'identity', 'sessions', 'meta'})
         self.assertEqual(len(local_db.matches()), 2)
 
     def test_a_version_1_database_gets_sessions_and_keeps_its_matches(self):
@@ -91,8 +91,33 @@ class Schema(TempDb):
         self.assertEqual([m['id'] for m in local_db.matches()], ['m1'])
         self.assertEqual(len(local_db.sessions()), 1)
         conn = sqlite3.connect(self.db)
-        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], local_db.SCHEMA_VERSION)
         conn.close()
+
+    def test_a_version_2_database_gets_the_meta_table_and_keeps_its_rows(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)  # as the app before import times left it
+        local_db._run(conn, local_db.SCHEMA)
+        local_db._run(conn, local_db.SESSIONS_SCHEMA)
+        conn.execute('PRAGMA user_version = 2')
+        conn.execute("INSERT INTO skill_history (game, start, end, skill) VALUES ('cod.exe', 1000, 1600, -120)")
+        conn.execute("INSERT INTO sessions (id, started_at, ended_at) VALUES ('s1', 1000, 2000)")
+        conn.close()
+        self.assertIsNone(local_db.skill_imported_at())  # never recorded, though there are export rows
+        self.assertEqual([r['skill'] for r in local_db.skill_rows('cod.exe')], [-120])
+        self.assertEqual([s['id'] for s in local_db.sessions()], ['s1'])
+        local_db.set_skill_imported(5000.0)
+        self.assertEqual(local_db.skill_imported_at(), 5000.0)
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+        conn.close()
+
+    def test_import_time_is_kept_and_replaced(self):
+        self.assertIsNone(local_db.skill_imported_at())
+        local_db.set_skill_imported(1700000000.5)
+        local_db._ready.discard(self.db)  # as if the app started again
+        self.assertEqual(local_db.skill_imported_at(), 1700000000.5)
+        local_db.set_skill_imported(1700600000)
+        self.assertEqual(local_db.skill_imported_at(), 1700600000.0)
 
     def test_no_wal_files_next_to_the_database(self):
         for i in range(5):
@@ -140,6 +165,57 @@ class Sharing(TempDb):
         self.assertEqual(local_db.queued_count(SERVER), 260)
         self.assertEqual({m['share_state'] for m in local_db.matches()}, {'queued'})
         self.assertEqual(local_db.queued_count('https://other.test'), 0)
+
+    def test_queued_newest_first(self):
+        ids = [local_db.add_match('cod.exe', 1000.0 + i * 700, 600, 'victory') for i in range(5)]
+        for match_id in (ids[2], ids[0], ids[4], ids[1], ids[3]):
+            local_db.queue_match(match_id, SERVER)
+        self.assertEqual([m['id'] for m in local_db.queued_matches(SERVER, limit=3, newest_first=True)],
+                         [ids[4], ids[3], ids[2]])
+
+    def test_pending_skills_are_those_of_matches_the_server_has(self):
+        def match(start, state, server=SERVER, skill=None):
+            match_id = local_db.add_match('cod.exe', start, 600, 'defeat')
+            if state != 'local':
+                local_db.queue_match(match_id, server)
+            if state in ('sent', 'skipped'):
+                local_db.mark_shared(match_id, state, server)
+            return match_id
+
+        old, new, queued = match(1000.0, 'sent'), match(3000.0, 'sent'), match(5000.0, 'queued')
+        skipped, elsewhere, local, no_skill = (match(7000.0, 'skipped'), match(9000.0, 'sent', 'https://other.test'),
+                                               match(11000.0, 'local'), match(13000.0, 'sent'))
+        local_db.add_skill_rows('cod.exe', [{'start': 1000.0 + i * 2000, 'end': 1600.0 + i * 2000, 'skill': -100 - i,
+                                             'mode': 'Hardpoint', 'map': 'Sentry', 'outcome': 'loss', 'score': 0,
+                                             'kills': 0, 'deaths': 0} for i in range(6)])
+        rows = local_db.skill_rows('cod.exe')
+        local_db.link_skills('cod.exe', dict(zip((old, new, queued, skipped, elsewhere, local),
+                                                 (r['row_id'] for r in rows))))
+        self.assertEqual(local_db.pending_skills(SERVER), [
+            {'lobby_id': new, 'skill': -101, 'mode': 'Hardpoint', 'map': 'Sentry'},
+            {'lobby_id': old, 'skill': -100, 'mode': 'Hardpoint', 'map': 'Sentry'}])  # newest first
+        self.assertEqual(local_db.pending_skill_count(SERVER), 2)
+        local_db.mark_skill_sent([old])
+        self.assertEqual([s['lobby_id'] for s in local_db.pending_skills(SERVER)], [new])
+        local_db.mark_shared(queued, 'sent', SERVER)  # uploaded after the import: its skill waits too
+        self.assertEqual([s['lobby_id'] for s in local_db.pending_skills(SERVER, limit=1)], [queued])
+        self.assertEqual(local_db.pending_skill_count(SERVER), 2)
+        self.assertNotIn(no_skill, [s['lobby_id'] for s in local_db.pending_skills(SERVER)])
+
+    def test_a_skill_linked_again_is_only_sent_again_when_it_changed(self):
+        match_id = local_db.add_match('cod.exe', 1000.0, 600, 'defeat')
+        local_db.queue_match(match_id, SERVER)
+        local_db.mark_shared(match_id, 'sent', SERVER)
+        local_db.add_skill_rows('cod.exe', [{'start': s, 'end': s + 600, 'skill': k, 'mode': None, 'map': None,
+                                             'outcome': None, 'score': None, 'kills': None, 'deaths': None}
+                                            for s, k in ((990.0, -100), (1010.0, -90))])
+        first, second = (r['row_id'] for r in local_db.skill_rows('cod.exe'))
+        local_db.link_skills('cod.exe', {match_id: first})
+        local_db.mark_skill_sent([match_id])
+        local_db.link_skills('cod.exe', {match_id: first})  # the same skill: nothing to send
+        self.assertEqual(local_db.pending_skill_count(SERVER), 0)
+        local_db.link_skills('cod.exe', {match_id: second})  # matched to another row: send the new skill
+        self.assertEqual(local_db.pending_skills(SERVER), [{'lobby_id': match_id, 'skill': -90, 'mode': None, 'map': None}])
 
     def test_queue_unshared_takes_every_local_match_once(self):
         csv = local_db.add_match('cod.exe', 1000.0, 600, 'victory', precise=False)

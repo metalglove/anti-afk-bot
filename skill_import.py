@@ -3,9 +3,10 @@
 The export has, per game, one row per multiplayer match with the skill rating the player
 entered it with. This module keeps only the match columns below, never the rest of the
 export (IP addresses, ids, devices and so on), and stores them in afk.db (local_db.py).
-It then matches those rows to every match the bot recorded on this computer, and when
-sharing is on, sends only the skill of the matches the leaderboard already has. The
-export file itself never leaves the computer.
+It then matches those rows to every match the bot recorded on this computer. While
+sharing is on, only the skill of the matches the leaderboard has is sent: right away for
+those it already has, by the uploader (stats_client) for those it gets later. The export
+file itself never leaves the computer.
 
 summary() turns a game's skill history into a suggestion. Matchmaking goes by about your
 last AVERAGE_MATCHES matches, so it looks at their average: play normally while it is low,
@@ -16,6 +17,7 @@ import io
 import math
 import os
 import threading
+import time
 import zipfile
 from html.parser import HTMLParser
 from typing import NamedTuple, Optional
@@ -235,43 +237,39 @@ def _sharing_on():
 
 
 def import_export(path):
-    """Read an export, add it to afk.db, match it to the matches the bot recorded, and send
-    the skill of the matches the leaderboard already has when sharing is on. Blocking."""
+    """Read an export, add it to afk.db and match it to the matches the bot recorded. The
+    skill of the matches the leaderboard has (now or once it gets them) waits in afk.db for
+    the uploader; when sharing is on, a first request (up to stats_client.SKILL_BATCH) goes
+    right away. Blocking.
+    report['sent']: how many were sent now; report['pending']: how many still wait."""
     export = load_export(path)
-    report = {'games': {}, 'sent': 0, 'send_error': None}
-    unsent = []
+    report = {'games': {}, 'sent': 0, 'send_error': None, 'pending': 0}
     with _lock:
         for game, matches in export.items():
             new = local_db.add_skill_rows(game, matches)
             rows = local_db.skill_rows(game)
-            local = local_db.matches(game)
-            matched = match_lobbies(rows, local)
+            matched = match_lobbies(rows, local_db.matches(game))
             local_db.link_skills(game, {match_id: rows[i]['row_id'] for match_id, i in matched.items()})
-            by_id = {m['id']: m for m in local}
-            for match_id, i in matched.items():
-                m = by_id[match_id]
-                if (m['share_state'] == 'sent' and m['server'] == stats_client.SERVER_URL
-                        and not (m['skill_sent'] and m['skill'] == rows[i]['skill'])):
-                    unsent.append({'lobby_id': match_id, 'skill': rows[i]['skill'],
-                                   'mode': rows[i]['mode'] or None, 'map': rows[i]['map'] or None})
             report['games'][game] = {'matches': len(matches), 'new': new,
                                      'latest_skill': rows[-1]['skill'] if rows else None,
                                      'matched_lobbies': len(matched)}
+        local_db.set_skill_imported(time.time())
 
-    if unsent and _sharing_on():
-        try:
-            stats_client.send_lobby_skills(unsent)
-            report['sent'] = len(unsent)
-            local_db.mark_skill_sent([item['lobby_id'] for item in unsent])
-        except stats_client.ServerError as e:
-            if e.status == 429:
-                minutes = max(1, round((e.retry_after or 600) / 60))
-                report['send_error'] = (f"The leaderboard is busy; import the export again in about "
-                                        f"{minutes} minute{'s' if minutes != 1 else ''} to send the rest.")
-            elif e.status == 0:
-                report['send_error'] = "Couldn't reach the leaderboard. Import the export again later."
-            else:
-                report['send_error'] = f"The leaderboard didn't take the skill ratings: {e.message or e.error or e.status}"
+    if _sharing_on() and stats_client.pending_skill_count():
+        # One request right away; the uploader sends the rest, so this doesn't hold it up.
+        sent, error = stats_client.send_pending_skills(max_batches=1)
+        report['sent'] = sent
+        if error is not None and error.status == 429:
+            minutes = max(1, round((error.retry_after or 600) / 60))
+            report['send_error'] = (f"The leaderboard is busy; the rest of the skill ratings go out by themselves "
+                                    f"in about {minutes} minute{'s' if minutes != 1 else ''}.")
+        elif error is not None and stats_client.unreachable(error.status):
+            report['send_error'] = "Couldn't reach the leaderboard; the skill ratings go out by themselves later."
+        elif error is not None:
+            report['send_error'] = (f"The leaderboard didn't take the skill ratings: "
+                                    f"{error.message or error.error or error.status}")
+        stats_client.wake()  # the uploader sends what's left as soon as the server allows
+    report['pending'] = stats_client.pending_skill_count()
     return report
 
 
@@ -280,6 +278,17 @@ def import_export(path):
 def games():
     """Game ids that have a skill history."""
     return local_db.skill_games()
+
+
+def last_import():
+    """When an export was last imported (unix seconds), or None if there's none. Exports
+    imported before this was recorded count from their newest match: the export was made
+    after it, so it's at least that old."""
+    recorded = local_db.skill_imported_at()
+    if recorded is not None:
+        return recorded
+    newest = [rows[-1]['start'] for rows in (local_db.skill_rows(game) for game in local_db.skill_games()) if rows]
+    return max(newest) if newest else None
 
 
 def _percentile(values, p):

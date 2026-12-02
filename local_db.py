@@ -49,7 +49,7 @@ CSV_FILE = os.path.join(APP_DIR, 'matches.csv')  # where older versions wrote it
 DEFAULT_GAME = 'cod.exe'      # matches.csv rows from before games were recorded were MW4
 CSV_TIME_FORMAT = '%Y-%m-%d %H:%M'  # local time, as matches.csv wrote it
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id          TEXT PRIMARY KEY,           -- uuid4; also the lobby id on the server
@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_share ON sessions (share_state, server, started_at);
 """
+# Version 3: single values, such as when the data export was last imported.
+META_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value                                   -- no type: keeps what was stored
+);
+"""
+SKILL_IMPORTED_AT = 'skill_imported_at'     # unix seconds of the last successful export import
 MATCH_COLUMNS = ('id', 'game', 'started_at', 'duration_s', 'result', 'precise', 'players', 'team_scores',
                  'final_read', 'share_state', 'server', 'shared_at', 'attempts', 'skill', 'skill_sent')
 SKILL_COLUMNS = ('game', 'start', 'end', 'skill', 'mode', 'map', 'outcome', 'score', 'kills', 'deaths')
@@ -148,6 +156,8 @@ def _migrate(conn):
         _run(conn, SCHEMA)
     if version < 2:
         _run(conn, SESSIONS_SCHEMA)
+    if version < 3:
+        _run(conn, META_SCHEMA)
     if version < SCHEMA_VERSION:
         conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
@@ -281,10 +291,11 @@ def next_queued(server):
     return _row(row) if row else None
 
 
-def queued_matches(server, limit=None):
-    """Matches waiting to be sent to `server`, oldest first (at most `limit`)."""
-    query = """SELECT * FROM matches WHERE share_state = 'queued' AND server = ?
-                ORDER BY started_at, rowid"""
+def queued_matches(server, limit=None, newest_first=False):
+    """Matches waiting to be sent to `server`, oldest first or newest first (at most `limit`)."""
+    order = 'started_at DESC, rowid DESC' if newest_first else 'started_at, rowid'
+    query = f"""SELECT * FROM matches WHERE share_state = 'queued' AND server = ?
+                ORDER BY {order}"""
     params = (server,)
     if limit is not None:
         query += ' LIMIT ?'
@@ -452,6 +463,35 @@ def add_skill_rows(game, rows):
     return after - before
 
 
+def set_skill_imported(at):
+    """Remember when an export was imported (unix seconds)."""
+    with transaction() as conn:
+        conn.execute("""INSERT INTO meta (key, value) VALUES (?, ?)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value""", (SKILL_IMPORTED_AT, float(at)))
+
+
+def skill_imported_at():
+    """When an export was last imported (unix seconds), or None if never since this was recorded."""
+    with transaction(write=False) as conn:
+        row = conn.execute('SELECT value FROM meta WHERE key = ?', (SKILL_IMPORTED_AT,)).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
+
+
+def set_meta(key, value):
+    """Remember a single value (a number or text) under `key`. Kept here rather than in the
+    app's settings.json, it survives a new app folder (an update by hand, a fresh unzip)."""
+    with transaction() as conn:
+        conn.execute("""INSERT INTO meta (key, value) VALUES (?, ?)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value""", (key, value))
+
+
+def get_meta(key, default=None):
+    """The value stored under `key`, or `default` if there is none."""
+    with transaction(write=False) as conn:
+        row = conn.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
+    return default if row is None or row[0] is None else row[0]
+
+
 def skill_rows(game):
     """A game's export rows, oldest first, with their rowid as 'row_id'."""
     with transaction(write=False) as conn:
@@ -472,8 +512,35 @@ def link_skills(game, links):
         conn.execute('UPDATE skill_history SET match_id = NULL WHERE game = ?', (game,))
         for match_id, row_id in links.items():
             conn.execute('UPDATE skill_history SET match_id = ? WHERE rowid = ?', (match_id, row_id))
-            conn.execute("""UPDATE matches SET skill = (SELECT skill FROM skill_history WHERE rowid = ?)
-                             WHERE id = ?""", (row_id, match_id))
+            # A skill that changed has to be sent again.
+            conn.execute("""UPDATE matches SET skill = (SELECT skill FROM skill_history WHERE rowid = ?1),
+                                   skill_sent = CASE WHEN skill IS (SELECT skill FROM skill_history WHERE rowid = ?1)
+                                                     THEN skill_sent ELSE 0 END
+                             WHERE id = ?2""", (row_id, match_id))
+
+
+PENDING_SKILLS = """FROM matches WHERE share_state = 'sent' AND server = ? AND skill IS NOT NULL
+                     AND skill_sent = 0"""
+
+
+def pending_skills(server, limit=None):
+    """Skills to send to `server`: matches it has, with a skill from an export not sent yet,
+    newest first, as [{'lobby_id', 'skill', 'mode', 'map'}] (at most `limit`)."""
+    query = f"""SELECT id AS lobby_id, skill,
+                       (SELECT mode FROM skill_history WHERE match_id = matches.id LIMIT 1) AS mode,
+                       (SELECT map FROM skill_history WHERE match_id = matches.id LIMIT 1) AS map
+                {PENDING_SKILLS} ORDER BY started_at DESC, rowid DESC"""
+    params = (server,)
+    if limit is not None:
+        query += ' LIMIT ?'
+        params += (int(limit),)
+    with transaction(write=False) as conn:
+        return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+
+def pending_skill_count(server):
+    with transaction(write=False) as conn:
+        return conn.execute(f'SELECT count(*) {PENDING_SKILLS}', (server,)).fetchone()[0]
 
 
 def mark_skill_sent(match_ids):

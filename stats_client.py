@@ -6,11 +6,13 @@ On by default; the user can turn off "Share with the leaderboard" in Settings. W
   They're kept in afk.db (local_db.py), per server.
 - Every finished match (victory, defeat, tie) saved by the bot is queued in afk.db with
   the names and teams read from its scoreboard, and sent in the background in batches of
-  up to 100 (one batch a minute; the server takes at most 480 matches a day per
-  identity, and says when to send the rest). A match it calls implausible is skipped.
+  up to 100, newest first (one batch a minute; the server takes at most 480 matches a day
+  per identity, and says when to send the rest; a new match doesn't skip that wait). A
+  match it calls implausible is skipped. When it refuses a whole batch, the halves go on
+  their own, down to the one match it won't take, which is skipped.
 - Every AFK session (Start to Stop, saved in afk.db by the bot) is queued when it ends
-  and sent after the matches, up to 50 at once: game, start, end, matches, time in
-  matches and kicks. One the app didn't get to stop (a crash, a power cut) is closed
+  and sent with each batch of matches, up to 50 at once: game, start, end, matches, time
+  in matches and kicks. One the app didn't get to stop (a crash, a power cut) is closed
   at the next start with what it had at its last match.
 - While the app is open, a heartbeat tells the server every 30 s what the bot is doing
   (state, game, match and session start, matches this session), so the maintainer can
@@ -20,7 +22,8 @@ On by default; the user can turn off "Share with the leaderboard" in Settings. W
   (queue_backlog); CSV ones are marked from_csv and have no scoreboard names.
 - Every match the server took stays marked in afk.db, so a later Activision data export
   can be matched to it on this computer (skill_import.py). Only the skill for those
-  lobbies is sent (send_lobby_skills); the export itself never leaves the computer.
+  lobbies is sent (send_pending_skills, also for matches the server gets after the
+  import); the export itself never leaves the computer.
 
 Requests are signed with the secret (see sign()); the server side of this protocol is
 in the anti-afk-server repository and must stay compatible with it.
@@ -28,6 +31,7 @@ in the anti-afk-server repository and must stay compatible with it.
 import hashlib
 import hmac
 import json
+import math
 import os
 import threading
 import time
@@ -46,6 +50,10 @@ SKILL_BATCH = 1000          # lobby skills per request (the server's limit)
 LOBBY_BATCH = 100           # matches per upload request (the server's limit)
 SESSION_BATCH = 50          # sessions per upload request (the server's limit)
 BATCH_GAP = 60              # seconds between upload requests (the server takes one a minute)
+DAILY_LIMIT = 480           # matches the server takes per identity in 24 hours
+IDLE = 3600                 # seconds to sleep when nothing waits (a new match wakes the uploader)
+REFUSED = (400, 413, 422)   # the server refused a whole request: something in it is bad
+MAX_REFUSED_IN_A_ROW = 5    # more single items refused than this, with nothing taken: the server's at fault
 TIMEOUT = 20
 RETRY_MIN, RETRY_MAX = 60, 1800
 HEARTBEAT_INTERVAL = 30     # seconds between heartbeats (the server may ask for another interval)
@@ -58,6 +66,16 @@ _wake = threading.Event()
 _stop = threading.Event()
 _presence = None             # callable returning the bot's state for heartbeats (set_presence)
 status = {'state': 'off', 'message': '', 'display_name': None, 'queued': 0, 'sent': 0}
+# What the server said about when to send again, per kind ('lobbies', 'sessions', 'skills'):
+# the _clock() time before which nothing of that kind is sent. Waking the uploader doesn't skip it.
+_not_before = {}
+_clock = time.monotonic      # a change of the computer's clock can't stretch or skip a wait
+# Match ids to send next after the server refused a whole batch (halves, the next one last),
+# and while those halves go: the single matches it refused, and whether it took any half. Only
+# when it took others are the refused ones skipped; if it took none, the server's at fault.
+_split = []
+_splitting = {'active': False, 'ids': [], 'error': None, 'taken': False}
+_skills_lock = threading.Lock()  # the uploader and an import send pending skills one at a time
 
 
 def available():
@@ -219,19 +237,82 @@ def shared_lobbies():
             for m in local_db.shared_matches(SERVER_URL)]
 
 
-def send_lobby_skills(items):
-    """Send [{'lobby_id', 'skill', 'mode', 'map'}] for lobbies already shared. Returns how
-    many the server accepted. Raises ServerError (e.g. 429 with retry_after)."""
-    identity = load_identity()
+def pending_skill_count():
+    """How many skill ratings wait to be sent: matched to a match this server already has."""
+    try:
+        return local_db.pending_skill_count(SERVER_URL)
+    except local_db.sqlite3.Error:
+        return 0
+
+
+def send_pending_skills(identity=None, max_batches=None):
+    """Send the skill ratings of matches this server already has and that weren't sent yet,
+    up to SKILL_BATCH a request (at most `max_batches` requests). Each request the server
+    takes is marked sent right away. Returns (how many were sent, the ServerError that
+    stopped it or None); a 429 holds skills back for as long as the server asks."""
+    identity = identity or load_identity()
     if not (available() and identity.get('client_id')):
-        raise ServerError(0, 'not_registered', "Sharing isn't set up yet.")
-    accepted = 0
-    for i in range(0, len(items), SKILL_BATCH):
-        batch = [{'lobby_id': item['lobby_id'], 'skill': item['skill'],
-                  'mode': item.get('mode'), 'map': item.get('map')} for item in items[i:i + SKILL_BATCH]]
-        reply = request('POST', '/v1/lobby-skills', {'lobbies': batch}, identity)
-        accepted += int(reply.get('accepted', 0))
-    return accepted
+        return 0, ServerError(0, 'not_registered', "Sharing isn't set up yet.")
+    tally = {'sent': 0}
+    with _skills_lock:
+        batches = 0
+        while max_batches is None or batches < max_batches:
+            held = _held('skills')
+            if held:
+                return tally['sent'], ServerError(429, 'rate_limited', 'Too many skill submissions.', math.ceil(held))
+            items = local_db.pending_skills(SERVER_URL, limit=SKILL_BATCH)
+            if not items:
+                break
+            refused = {'ids': [], 'error': None, 'taken': False}
+            try:
+                _post_skills(identity, items, tally, refused)
+            except ServerError as e:
+                if e.status == 429:
+                    _hold('skills', max(30, e.retry_after or 600))
+                return tally['sent'], e
+            if refused['ids']:
+                if not refused['taken']:  # it took none of them: the server's at fault, keep them
+                    return tally['sent'], refused['error']
+                # It took the others, so these ratings are what it won't take: don't send them again.
+                local_db.mark_skill_sent(refused['ids'])
+                print(f"   The leaderboard refused {len(refused['ids'])} skill rating"
+                      f"{'s' if len(refused['ids']) != 1 else ''}, so they won't be sent: {_reason(refused['error'])}")
+            batches += 1
+    return tally['sent'], None
+
+
+def _reason(error):
+    return error.message or error.error or error.status
+
+
+def _post_skills(identity, items, tally, refused):
+    """Send one request of skill ratings and mark them sent. When the server refuses the
+    whole request, send each half on its own, down to the single ratings it won't take,
+    which are collected in refused['ids'] (the caller drops them only if the server took
+    others: refused['taken']). Raises once more than MAX_REFUSED_IN_A_ROW single ratings were
+    refused with none taken: the server refuses everything, so nothing is dropped."""
+    body = {'lobbies': [{'lobby_id': item['lobby_id'], 'skill': item['skill'],
+                         'mode': item.get('mode') or None, 'map': item.get('map') or None} for item in items]}
+    try:
+        reply = request('POST', '/v1/lobby-skills', body, identity)
+    except ServerError as e:
+        if e.status not in REFUSED or e.error == 'clock_skew':
+            raise
+        if len(items) > 1:
+            half = len(items) // 2
+            _post_skills(identity, items[:half], tally, refused)
+            _post_skills(identity, items[half:], tally, refused)
+            return
+        refused['ids'].append(items[0]['lobby_id'])
+        refused['error'] = e
+        if not refused['taken'] and len(refused['ids']) > MAX_REFUSED_IN_A_ROW:
+            raise  # it refuses everything: keep them until it takes something again
+        return
+    if not isinstance(reply, dict):
+        raise ServerError(200, 'bad_reply', "The leaderboard sent an unexpected reply.")
+    local_db.mark_skill_sent([item['lobby_id'] for item in items])
+    tally['sent'] += len(items)
+    refused['taken'] = True
 
 
 def queue_backlog():
@@ -275,11 +356,58 @@ def _set(state, message=''):
     status['state'], status['message'] = state, message
 
 
+def wake():
+    """Have the uploader look for work now (it still keeps to what the server asked)."""
+    _wake.set()
+
+
 def _wait(seconds):
     """Sleep, waking early when a match is queued or sharing is switched. False on stop."""
-    _wake.clear()
     _wake.wait(seconds)
     return not _stop.is_set()
+
+
+def _hold(kind, seconds):
+    """Send nothing of `kind` for `seconds`, as the server asked."""
+    _not_before[kind] = _clock() + seconds
+
+
+def _held(kind):
+    """Seconds before `kind` may be sent again (0: right away)."""
+    return max(0.0, _not_before.get(kind, 0.0) - _clock())
+
+
+def reset_holds():
+    """Forget what the server asked (a new identity starts afresh)."""
+    _not_before.clear()
+    _split.clear()
+    _splitting.update(active=False, ids=[], error=None, taken=False)
+
+
+def _duration(seconds):
+    if seconds < 90 * 60:
+        minutes = max(1, round(seconds / 60))
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    if seconds < 36 * 3600:
+        hours = round(seconds / 3600)
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    days = round(seconds / 86400)
+    return f"{days} day{'s' if days != 1 else ''}"
+
+
+def wait_estimate(queued=None):
+    """About how long the queued matches take to reach the leaderboard, e.g. "about 4 days
+    (the leaderboard takes 480 a day)", or '' when they fit in one batch."""
+    queued = status['queued'] if queued is None else queued
+    if queued <= LOBBY_BATCH:
+        return ''
+    held = _held('lobbies')
+    if queued > DAILY_LIMIT:
+        seconds, daily = max(held, queued / DAILY_LIMIT * 86400), True
+    else:  # one batch a minute, unless the server is holding them for the daily limit
+        seconds, daily = max(held, (math.ceil(queued / LOBBY_BATCH) - 1) * BATCH_GAP), held > BATCH_GAP
+    text = f"about {_duration(seconds)}"
+    return text + f" (the leaderboard takes {DAILY_LIMIT} a day)" if daily else text
 
 
 def register():
@@ -299,37 +427,112 @@ def register():
         print(f"Already on the leaderboard as {identity['display_name']}.")
     else:
         print(f"Joined the leaderboard as {identity['display_name']}.")
+    reset_holds()
     queue_backlog()
     return identity
 
 
 def step():
-    """Do the next piece of work. Returns seconds to wait before the next step."""
+    """Do the next piece of work: a batch of matches, then a batch of sessions and of skill
+    ratings, each when it's due. Returns seconds to wait before the next step."""
     identity = load_identity()
     if not identity.get('client_id'):
         if register() is None:
             return 1
         return 0
     status['display_name'] = identity['display_name']
-    return send_batch(identity)
+    waits = [send_batch(identity), send_sessions(identity), send_skills(identity)]
+    _set('ready', f"{status['queued']} waiting to send" if status['queued'] else '')
+    waits = [wait for wait in waits if wait is not None]
+    return min(waits) if waits else IDLE
+
+
+def _reply(reply):
+    if not isinstance(reply, dict):
+        raise ServerError(200, 'bad_reply', "The leaderboard sent an unexpected reply.")
+    results = reply.get('results') or []
+    if not isinstance(results, list):
+        raise ServerError(200, 'bad_reply', "The leaderboard sent an unexpected reply.")
+    return results
+
+
+def _next_matches():
+    """The next matches to send: what's left of a batch the server refused, else the newest
+    queued ones (live matches show up right away while older ones trickle in)."""
+    while _split:
+        ids = _split.pop()
+        matches = [m for m in map(local_db.get_match, ids)
+                   if m and m['share_state'] == 'queued' and m['server'] == SERVER_URL]
+        if matches:
+            return matches
+    if _splitting['active']:
+        _settle_refused()
+    return local_db.queued_matches(SERVER_URL, limit=LOBBY_BATCH, newest_first=True)
+
+
+def _settle_refused():
+    """All halves of a refused batch went. Skip the single matches the server refused, but
+    only if it took others: then they're what it won't take. If it took none, it's the
+    server's fault: keep them all queued and back off (raises the server's error)."""
+    ids, error, taken = _splitting['ids'], _splitting['error'], _splitting['taken']
+    _splitting.update(active=False, ids=[], error=None, taken=False)
+    if not ids:
+        return
+    if not taken:
+        raise error
+    for match_id in ids:
+        local_db.mark_shared(match_id, 'skipped', SERVER_URL)
+    print(f"   The leaderboard refused {len(ids)} match{'es' if len(ids) != 1 else ''}, so "
+          f"{'they were' if len(ids) != 1 else 'it was'} skipped: {_reason(error)}")
+
+
+def _refuse(matches, error):
+    """The server refused a whole batch: send each half on its own next, down to the single
+    matches it won't take (skipped once the halves are done, if it took others)."""
+    if not _splitting['active']:
+        _splitting.update(active=True, ids=[], error=None, taken=False)
+    if len(matches) > 1:
+        half = len(matches) // 2
+        _split.append([m['id'] for m in matches[half:]])
+        _split.append([m['id'] for m in matches[:half]])
+        return
+    _splitting['ids'].append(matches[0]['id'])
+    _splitting['error'] = error
+    if not _splitting['taken'] and len(_splitting['ids']) > MAX_REFUSED_IN_A_ROW:
+        # It refuses everything: skip nothing, keep them queued until it takes a batch again.
+        _split.clear()
+        _splitting.update(active=False, ids=[], error=None, taken=False)
+        raise error
 
 
 def send_batch(identity):
-    """Send the oldest queued matches (up to LOBBY_BATCH) in one request. Returns seconds to
-    wait before the next step."""
-    matches = local_db.queued_matches(SERVER_URL, limit=LOBBY_BATCH)
+    """Send the newest queued matches (up to LOBBY_BATCH) in one request. Returns seconds
+    before the next batch may go, or None when no match waits."""
+    held = _held('lobbies')
+    if held:
+        status['queued'] = local_db.queued_count(SERVER_URL)
+        return held if status['queued'] else None
+    matches = _next_matches()
     if not matches:
         status['queued'] = 0
-        return send_sessions(identity)
+        return None
     try:
         reply = request('POST', '/v1/lobbies/batch', {'lobbies': [_payload(m) for m in matches]}, identity)
     except ServerError as e:
         if e.status == 429:
+            wait = max(30, e.retry_after or BATCH_GAP)
+            _hold('lobbies', wait)
             status['queued'] = local_db.queued_count(SERVER_URL)
-            _set('ready', f"{status['queued']} waiting to send")
-            return max(30, e.retry_after or BATCH_GAP)
+            return wait
+        if e.status in REFUSED and e.error != 'clock_skew':
+            _refuse(matches, e)  # a refused request doesn't count as the minute's batch
+            status['queued'] = local_db.queued_count(SERVER_URL)
+            return 0 if status['queued'] else None
         raise  # anything else is about the whole request: back off and try again later
-    results = reply.get('results') or []
+    _hold('lobbies', BATCH_GAP)  # the server takes one batch a minute
+    if _splitting['active']:
+        _splitting['taken'] = True
+    results = _reply(reply)
     by_id = {r.get('id'): r for r in results if isinstance(r, dict)}
     later, skipped = [], []
     for i, match in enumerate(matches):
@@ -350,13 +553,10 @@ def send_batch(identity):
         print(f"   The leaderboard skipped {len(skipped)} match{'es' if len(skipped) != 1 else ''}: {skipped[0]}")
     status['queued'] = local_db.queued_count(SERVER_URL)
     if later:
-        _set('ready', f"{status['queued']} waiting to send")
-        return max(BATCH_GAP, max(later))
-    if status['queued']:
-        _set('ready', f"{status['queued']} waiting to send")
-        return BATCH_GAP
-    _set('ready', '')
-    return 0
+        wait = max(BATCH_GAP, max(later))
+        _hold('lobbies', wait)
+        return wait
+    return BATCH_GAP if status['queued'] else None
 
 
 def unreachable(status):
@@ -373,41 +573,68 @@ def _session_payload(session):
 
 
 def send_sessions(identity):
-    """Send the oldest queued sessions (once no match is waiting). Returns seconds to wait
-    before the next step."""
+    """Send the oldest queued sessions (up to SESSION_BATCH; they don't wait for the matches).
+    Returns seconds before the next ones may go, or None when none wait."""
     sessions = local_db.queued_sessions(SERVER_URL, limit=SESSION_BATCH)
     if not sessions:
-        _set('ready', '')
-        return 3600
+        return None
+    held = _held('sessions')
+    if held:
+        return held
     try:
         reply = request('POST', '/v1/sessions', {'sessions': [_session_payload(s) for s in sessions]}, identity)
     except ServerError as e:
         if e.status in (404, 405):  # an older server without sessions: keep them for later
-            _set('ready', '')
-            return 3600
+            _hold('sessions', IDLE)
+            return IDLE
         if e.status == 429:
-            return max(30, e.retry_after or BATCH_GAP)
+            wait = max(30, e.retry_after or BATCH_GAP)
+            _hold('sessions', wait)
+            return wait
         raise
-    by_id = {r.get('id'): r for r in reply.get('results') or [] if isinstance(r, dict)}
-    later = []
+    by_id = {r.get('id'): r for r in _reply(reply) if isinstance(r, dict)}
+    later, marked = [], 0
     for session in sessions:
         result = by_id.get(session['id']) or {}
         if result.get('status') in ('accepted', 'duplicate'):
             local_db.mark_session_shared(session['id'], 'sent')
+            marked += 1
         elif result.get('status') == 'rejected':
             local_db.mark_session_shared(session['id'], 'skipped')
+            marked += 1
         elif result.get('status') == 'later':
             later.append(int(result.get('retry_after') or BATCH_GAP))
-    _set('ready', '')
     if later:
-        return max(BATCH_GAP, max(later))
-    return 0 if len(sessions) == SESSION_BATCH else 3600
+        wait = max(BATCH_GAP, max(later))
+        _hold('sessions', wait)
+        return wait
+    return 0 if marked and len(sessions) == SESSION_BATCH else None
+
+
+def send_skills(identity):
+    """Send one request of pending skill ratings (matches the server got after an export was
+    imported, too). Returns seconds before the next may go, or None when none wait."""
+    if not local_db.pending_skill_count(SERVER_URL):
+        return None
+    held = _held('skills')
+    if held:
+        return held
+    _, error = send_pending_skills(identity, max_batches=1)
+    if error is not None:
+        if error.status == 429:
+            return _held('skills') or BATCH_GAP
+        if error.status in (404, 405):  # an older server without skill ratings
+            _hold('skills', IDLE)
+            return IDLE
+        raise error
+    return 0 if local_db.pending_skill_count(SERVER_URL) else None
 
 
 def run():
-    """Uploader thread: idles while sharing is off."""
+    """Uploader thread: idles while sharing is off. Never ends before shutdown()."""
     retry = RETRY_MIN
     while not _stop.is_set():
+        _wake.clear()  # a wake while this step runs starts the next one right away
         if not (available() and enabled.is_set()):
             _set('off')
             _wait(5)
@@ -427,6 +654,10 @@ def run():
                      else f"Leaderboard error: {e.message or e.error or e.status}")
                 delay, retry = retry, min(retry * 2, RETRY_MAX)
         except (KeyError, TypeError, ValueError, OSError, local_db.sqlite3.Error) as e:
+            _set('error', f"Leaderboard error: {e}")
+            delay, retry = retry, min(retry * 2, RETRY_MAX)
+        except Exception as e:  # anything else: say so and try again later, but never stop
+            print(f"   Leaderboard upload error: {type(e).__name__}: {e}")
             _set('error', f"Leaderboard error: {e}")
             delay, retry = retry, min(retry * 2, RETRY_MAX)
         if delay and not _wait(delay):
@@ -515,14 +746,22 @@ def run_heartbeat():
         _stop.wait(1)
 
 
-def start():
-    _stop.clear()
+def close_unfinished_sessions():
+    """Close sessions a run that didn't stop normally left open (a crash, a power cut), so
+    they can be sent. Call when the app starts, before the bot can start a new session (not
+    from start(), which may run later, after the sharing notice). Returns how many."""
     try:
-        closed = local_db.close_open_sessions()  # left open by a run that didn't stop normally
-        if closed:
-            print(f"Closed {closed} session{'s' if closed != 1 else ''} the app didn't get to stop.")
+        closed = local_db.close_open_sessions()
     except local_db.sqlite3.Error as e:
         print(f"   Couldn't check for unfinished sessions: {e}")
+        return 0
+    if closed:
+        print(f"Closed {closed} session{'s' if closed != 1 else ''} the app didn't get to stop.")
+    return closed
+
+
+def start():
+    _stop.clear()
     status['queued'] = queued()
     identity = load_identity()
     status['display_name'] = identity.get('display_name')

@@ -3,17 +3,18 @@
 Start it with `python app.py`, or AntiAFK.exe in the downloaded app. The engine is
 anti_afk.py; this is the window with the live state, a state diagram, session stats,
 the match history, the known screens and settings. Settings are remembered in
-settings.json.
+settings.json next to the app; whether to share with the leaderboard is kept in afk.db
+(local_db.py) too, so turning it off survives a broken settings.json or a new app folder.
 """
 import json
 import math
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
-import zipfile
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
@@ -25,6 +26,7 @@ import customtkinter as ctk
 
 import anti_afk as bot
 import skill_import
+import local_db
 import stats_client
 import updater
 
@@ -34,15 +36,21 @@ DEFAULTS = {'game': '', 'delay': 5,
             'read_interval': bot.READ_INTERVAL,
             'share_stats': True,            # sharing is opt-out
             'share_notice_shown': False}    # the one-time "what's shared" notice
+SHARING_KEYS = ('share_stats', 'share_notice_shown')  # also kept in afk.db's meta table
 SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
                 "\u2022 the game, when each match started, how long it took and the result\n"
-                "\u2022 the player names and teams on the match scoreboard (the bot opens it "
-                "with TAB for a moment)\n"
+                "\u2022 the player names and teams on the match scoreboard, yours included (the bot "
+                "opens it with TAB for a moment)\n"
                 "\u2022 each AFK session: when you pressed Start and Stop, matches and kicks\n"
                 "\u2022 matches you played before (and while sharing was off), sent in batches too\n"
+                "\u2022 while the app is open, a heartbeat every 30 seconds with what the bot is doing "
+                "(its state, the game, when the current match and session started, matches this "
+                "session) and the app version\n"
                 "\u2022 if you import your Activision data export: only the skill rating of the "
                 "matches the leaderboard already has (the export stays on this computer)\n\n"
-                "On the leaderboard you show up under a random name, not your in-game name.\n\n"
+                "On the public leaderboard you show up under a random name. The names on the "
+                "scoreboard, yours included, are sent to the leaderboard server, where only its "
+                "maintainer can see them.\n\n"
                 "You can turn this off any time in Settings \u2192 Share with the leaderboard.")
 
 # Colors (dark theme).
@@ -108,17 +116,103 @@ def history_page(rows, page, size=HISTORY_PAGE_SIZE):
     return shown, page, pages, first, first + len(shown) - 1 if shown else 0
 
 
-def load_settings():
+def read_settings_file(path=None):
+    """What settings.json holds, as saved: {} when it's missing or broken."""
     try:
-        with open(SETTINGS_FILE) as f:
-            settings = {**DEFAULTS, **json.load(f)}
+        with open(path or SETTINGS_FILE) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def load_settings(saved=None):
+    """The settings from settings.json (or `saved`, what read_settings_file() returned),
+    with DEFAULTS for what's missing. The sharing choice comes from load_sharing()."""
+    saved = read_settings_file() if saved is None else saved
+    try:
+        settings = {**DEFAULTS, **saved}
         game = (settings['game'] or '').strip()
         if 'game_mode' not in settings and game.lower() == bot.DEFAULT_GAME:
             game = ''
         settings['game'] = bot.game_from_title(game) or game
         return settings
-    except (OSError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return dict(DEFAULTS)
+
+
+def write_settings(data, path=None):
+    """Save settings.json atomically: a temporary file in the same folder, then os.replace, so a
+    crash or a full disk mid-save leaves the old file rather than half a new one. Raises OSError
+    (or TypeError for data JSON can't hold) with the old file untouched."""
+    path = path or SETTINGS_FILE
+    folder = os.path.dirname(os.path.abspath(path))
+    handle, temp = tempfile.mkstemp(prefix='.settings-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(handle, 'w') as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
+def load_sharing(saved, get=None, put=None):
+    """Whether sharing is on and whether the sharing notice was shown, as {key: bool}.
+
+    Kept in afk.db's meta table (%LOCALAPPDATA%\\AntiAFK in the downloaded app), which outlives
+    the app folder: a user who turned sharing off stays off after a broken settings.json or a
+    fresh unzip. A choice only settings.json has (saved by an older version) is copied into
+    the meta table once; with neither, DEFAULTS apply (sharing is opt-out). `saved` is what
+    read_settings_file() returned; get/put default to local_db's meta functions."""
+    get = get or local_db.get_meta
+    sharing = {}
+    for key in SHARING_KEYS:
+        try:
+            stored = get(key)
+        except (local_db.sqlite3.Error, OSError) as e:
+            print(f"Couldn't read the sharing choice from the local database: {e}")
+            stored = None
+        if stored is not None:
+            sharing[key] = bool(stored)
+        elif key in saved:
+            sharing[key] = bool(saved[key])
+            save_sharing(key, sharing[key], put)  # once: from now on the meta table has it
+        else:
+            sharing[key] = bool(DEFAULTS[key])
+    return sharing
+
+
+def save_sharing(key, value, put=None):
+    """Remember a sharing choice in afk.db's meta table. Returns whether that worked."""
+    try:
+        (put or local_db.set_meta)(key, int(bool(value)))
+        return True
+    except (local_db.sqlite3.Error, OSError) as e:
+        print(f"Couldn't save the sharing choice in the local database: {e}")
+        return False
+
+
+def start_sharing(notice_due, show_notice, start, after, delay=800):
+    """Start the leaderboard client (registration, uploads, heartbeat): right away, or, when the
+    sharing notice is due, only after the user closed it. notice_due() says whether it is due
+    (asked again when it's time to show it), show_notice() shows it and returns once it's
+    closed, after(ms, callback) schedules on the window's loop. If showing the notice fails,
+    nothing starts this time and the notice stays due."""
+    if not notice_due():
+        start()
+        return
+
+    def notice_then_start():
+        if notice_due():  # sharing may have been turned off meanwhile
+            show_notice()
+        start()
+    after(delay, notice_then_start)
 
 
 def card(parent, **kw):
@@ -181,6 +275,25 @@ def skill_import_message(report):
     if report['send_error']:
         lines.append(report['send_error'])
     return "\n".join(lines) or "The export has no multiplayer matches."
+
+
+SKILL_REIMPORT_DAYS = 7  # an export stops at the day it was made, so ask for a new one after a week
+SKILL_REIMPORT = "Request your data from Activision again and import the new zip to keep your rating up to date."
+
+
+def skill_export_reminder(last_import, now, has_history=False):
+    """The line about the last import on the Skill rating page, as (text, is_reminder).
+    A reminder once SKILL_REIMPORT_DAYS have passed, a quiet note before that, and no line
+    when nothing was imported (the page already asks for an export). has_history: there
+    are export rows from before the app recorded when it imported them."""
+    if last_import is None:
+        return (SKILL_REIMPORT, True) if has_history else (None, False)
+    days = max(0, int((now - last_import) // 86400))
+    if days >= SKILL_REIMPORT_DAYS:
+        return f"You last imported an export {days} days ago. {SKILL_REIMPORT}", True
+    if days == 0:
+        return "Last imported less than a day ago.", False
+    return f"Last imported {days} day{'s' if days != 1 else ''} ago.", False
 
 
 def skill_trend_text(trend):
@@ -456,6 +569,7 @@ class Pages:
         container.grid_columnconfigure(0, weight=1)
         container.grid_rowconfigure(0, weight=1)
         self.frames, self.buttons, self.current = {}, {}, None
+        self.on_show = None  # called with a page's name whenever it's shown
         for i, name in enumerate(names):
             frame = ctk.CTkFrame(container, fg_color='transparent')
             frame.grid(row=0, column=0, sticky='nswe')
@@ -476,6 +590,8 @@ class Pages:
                 button.configure(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color='white')
             else:
                 button.configure(fg_color='transparent', hover_color=NEUTRAL, text_color=MUTED)
+        if self.on_show:
+            self.on_show(name)
 
     def get(self):
         return self.current
@@ -505,8 +621,11 @@ class App:
             bot.migrate_history()
         except OSError as e:
             print(f"Couldn't update match history: {e}")
+        # Before the bot can start a session of this run (sharing may start later, after the notice).
+        stats_client.close_unfinished_sessions()
 
-        settings = load_settings()
+        saved = read_settings_file()
+        settings = {**load_settings(saved), **load_sharing(saved)}
         self.game = tk.StringVar(value=settings['game'])
         self.delay = tk.StringVar(value=str(settings['delay']))
         self.read_interval = tk.StringVar(value=f"{settings['read_interval']:g}")
@@ -517,7 +636,7 @@ class App:
         self.share_notice_shown = bool(settings['share_notice_shown'])
         stats_client.set_enabled(self.share_stats.get())
         stats_client.set_presence(bot.presence)  # heartbeats: who is AFKing right now
-        stats_client.start()
+        self.sharing_started = False  # stats_client.start() runs in start_sharing(), below
 
         root.title("Anti-AFK")
         root.geometry('1180x780')
@@ -529,12 +648,14 @@ class App:
         self.hotkeys = bot.Listener(on_press=bot.on_hotkey)
         self.hotkeys.start()
         self.refresh_screens()
-        self.update = None  # a newer release, once found
-        self.updating = False
+        # A newer release: downloads by itself in the app, installs after a click.
+        self.updates = updater.UpdateFlow(auto_download=updater.is_app_build())
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
-        if share_notice_due(settings, self.share_stats.get()):
-            self.root.after(800, self.show_share_notice)
+        # Nothing goes to the leaderboard before the user has closed the notice, if it's due.
+        start_sharing(lambda: share_notice_due({'share_notice_shown': self.share_notice_shown},
+                                               self.share_stats.get()),
+                      self.show_share_notice, self.start_sharing_client, self.root.after)
         self.poll()
 
     # -- layout ----------------------------------------------------------------
@@ -570,6 +691,11 @@ class App:
         self.build_skill(self.tabs.tab("Skill rating"))
         self.build_screens(self.tabs.tab("Screens"))
         self.build_settings(self.tabs.tab("Settings"))
+        self.tabs.on_show = self.page_shown
+
+    def page_shown(self, name):
+        if name == "Skill rating":
+            self.refresh_skill_reminder()  # the app may have been open for days
 
     def build_dashboard(self, tab):
         tab.grid_columnconfigure(0, weight=3, uniform='dash')
@@ -734,16 +860,20 @@ class App:
         ctk.CTkLabel(box, text="Request a copy of your data from Activision; they email you a zip. Choose that zip "
                                "here. It's read on this computer: the app keeps only each match's time, skill "
                                "rating, mode, map and result. With sharing on, it sends only the skill rating of "
-                               "matches the leaderboard already has.",
+                               "matches the leaderboard already has. An export only has matches up to the day it "
+                               "was made, so request a new one every week or so.",
                      text_color=MUTED, anchor='w', justify='left', wraplength=760,
                      font=ctk.CTkFont(FONT, 13)).grid(row=1, column=0, sticky='w', padx=20)
         self.skill_btn = ctk.CTkButton(box, text="Choose export…", width=150, height=36, corner_radius=9,
                                        fg_color=ACCENT, hover_color=ACCENT_HOVER,
                                        font=ctk.CTkFont(FONT, 14, 'bold'), command=self.choose_export)
         self.skill_btn.grid(row=0, column=1, rowspan=2, padx=20, pady=14)
+        self.skill_reminder = ctk.CTkLabel(box, text="", text_color=MUTED, anchor='w', justify='left',
+                                           wraplength=900, font=ctk.CTkFont(FONT, 13))
+        self.skill_reminder.grid(row=2, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 0))
         self.skill_status = ctk.CTkLabel(box, text="", text_color=TEXT, anchor='w', justify='left',
                                          wraplength=900, font=ctk.CTkFont(FONT, 13))
-        self.skill_status.grid(row=2, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 14))
+        self.skill_status.grid(row=3, column=0, columnspan=2, sticky='w', padx=20, pady=(4, 14))
 
         # Rating and advice for one game.
         overview = card(tab)
@@ -819,7 +949,17 @@ class App:
         if ok:
             self.refresh_skill()
 
+    def refresh_skill_reminder(self):
+        text, reminder = skill_export_reminder(skill_import.last_import(), time.time(),
+                                               has_history=bool(skill_import.games()))
+        if text is None:
+            self.skill_reminder.grid_remove()
+        else:
+            self.skill_reminder.configure(text=text, text_color=WARN if reminder else MUTED)
+            self.skill_reminder.grid()
+
     def refresh_skill(self):
+        self.refresh_skill_reminder()
         games = {bot.GAME_NAMES.get(g, g): g for g in skill_import.games()}
         if not games:
             self.skill_game.configure(values=["No export yet"], state='disabled')
@@ -1017,8 +1157,10 @@ class App:
                     "batches. Turn it off to stop sharing.", self.share_widget)
 
         if updater.is_app_build():
-            setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts. "
-                                                  "Updating keeps your settings and match history.",
+            setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts and "
+                                                  "downloads it in the background. Click \"Restart to update\" "
+                                                  "at the top to install it. Updating keeps your settings "
+                                                  "and match history.",
                     version_widget)
         else:
             setting("Version", "Running from source, so it doesn't update itself. Download the app from "
@@ -1045,7 +1187,10 @@ class App:
         if status['display_name']:
             parts.append(f"You're {status['display_name']}")
         if status['queued']:
-            parts.append(f"{status['queued']} match{'es' if status['queued'] != 1 else ''} waiting to send")
+            parts.append(f"{status['queued']:,} match{'es' if status['queued'] != 1 else ''} waiting to send")
+            estimate = stats_client.wait_estimate(status['queued'])  # only when it's more than one batch
+            if estimate:
+                parts.append(estimate)
         if status['state'] in ('registering', 'error') and status['message']:
             parts.append(status['message'])
         return ' · '.join(parts) or "Starting…"
@@ -1053,14 +1198,22 @@ class App:
     def share_toggled(self):
         on = self.share_stats.get()
         stats_client.set_enabled(on)  # off stops queuing and uploading right away
+        save_sharing('share_stats', on)  # in afk.db: survives a new app folder
         self.save_settings()
         print("Sharing with the leaderboard is on." if on else "Sharing with the leaderboard is off.")
 
     def show_share_notice(self):
-        """Tell the user once what is shared, since sharing is on by default."""
-        self.share_notice_shown = True
-        self.save_settings()
+        """Tell the user once what is shared, since sharing is on by default. Returns once
+        they closed it; only then does it count as shown."""
         messagebox.showinfo("Share with the leaderboard", SHARE_NOTICE)
+        self.share_notice_shown = True
+        save_sharing('share_notice_shown', True)
+        self.save_settings()
+
+    def start_sharing_client(self):
+        if not self.sharing_started:
+            self.sharing_started = True
+            stats_client.start()
 
     # -- actions -----------------------------------------------------------------
     @staticmethod
@@ -1075,11 +1228,11 @@ class App:
         data = {'game': game, 'game_mode': 'manual' if game else 'automatic',
                 'delay': max(0, self.number(self.delay, 5, int)),
                 'read_interval': max(0.5, self.number(self.read_interval, 3.0)),
+                # A copy of the choice in afk.db (load_sharing), which wins when both have it.
                 'share_stats': bool(self.share_stats.get()),
                 'share_notice_shown': bool(getattr(self, 'share_notice_shown', False))}
         try:
-            with open(SETTINGS_FILE, 'w') as f:
-                json.dump(data, f, indent=2)
+            write_settings(data)
         except OSError:
             pass
         return data
@@ -1223,76 +1376,163 @@ class App:
 
     # -- updates -----------------------------------------------------------------
     def check_for_update(self, manual=False):
-        if self.updating:
+        if self.updates.state == updater.INSTALLING:
             return
         self.version_label.configure(text="Checking…")
 
         def run():
             try:
                 found, problem = updater.check(), None
-            except (OSError, ValueError) as e:
+            except Exception as e:  # anything: "Checking…" must never stay
                 found, problem = None, e
             self.root.after(0, self.update_checked, found, problem, manual)
         threading.Thread(target=run, daemon=True).start()
 
     def update_checked(self, found, problem, manual):
-        self.update = found
         if problem:
             self.version_label.configure(text="Couldn't check")
+            print(f"Couldn't check for updates: {updater.problem_text(problem)}")
             if manual:
                 messagebox.showwarning("Anti-AFK", f"Couldn't check for updates. Is the internet working?\n\n"
-                                                   f"({problem})")
+                                                   f"({updater.problem_text(problem)})")
         elif found:
-            self.version_label.configure(text=f"Version {found['version']} is available")
-            self.update_chip.configure(text=f"  ⬆ Update to {found['version']}  ")
-            self.update_chip.pack(side='left', padx=4)
-            print(f"A new version ({found['version']}) is available. Click \"Update\" at the top to install it.")
+            if self.updates.found(found):
+                print(f"A new version ({found['version']}) is available."
+                      + ("" if self.updates.should_download() else " Click \"Update\" at the top to install it."))
+            if self.updates.should_download():
+                self.download_update()
+            self.show_update()
             if manual:
-                self.offer_update()
+                self.offer_update_after_check()
         else:
             self.version_label.configure(text="Up to date")
             if manual:
                 messagebox.showinfo("Anti-AFK", f"You have the newest version ({updater.VERSION}).")
 
+    def show_update(self):
+        """Show the update chip and the Settings line for where the update is."""
+        text = self.updates.chip_text()
+        if not text:
+            self.update_chip.pack_forget()
+            return
+        if self.update_chip.cget('text') != f"  {text}  ":
+            self.update_chip.configure(text=f"  {text}  ")
+        if not self.update_chip.winfo_manager():
+            self.update_chip.pack(side='left', padx=4)
+        self.version_label.configure(text=self.updates.status_text())
+
+    def offer_update_after_check(self):
+        """After "Check for updates" found a version: ask whether to update now."""
+        version, running = self.updates.update['version'], bot.is_started()
+        if self.updates.state == updater.READY:
+            question = f"Version {version} is downloaded (you have {updater.VERSION}).\n\nRestart now to update?"
+        elif self.updates.state in (updater.AVAILABLE, updater.DOWNLOADING):
+            question = (f"Version {version} is available (you have {updater.VERSION}).\n\nUpdate now? It "
+                        "downloads first; the app then closes and opens again by itself.")
+        else:
+            return
+        question += (" The bot stops when it installs." if running else "") + " Your settings and match history are kept."
+        if messagebox.askyesno("Update Anti-AFK", question):
+            self.start_install(may_stop_bot=running)
+
     def offer_update(self):
-        if not self.update or self.updating:
+        """A click on the update chip: update now (or as soon as it's downloaded). Asks first
+        only when the bot is running, since installing stops it."""
+        if not self.updates.can_update():
             return
-        version = self.update['version']
-        if not messagebox.askyesno("Update Anti-AFK",
-                                   f"Version {version} is available (you have {updater.VERSION}).\n\n"
-                                   "Update now? The bot stops, the app closes, and it opens again by itself "
-                                   "in a few seconds. Your settings and match history are kept."):
+        running = bot.is_started()
+        if self.updates.needs_confirmation(running):
+            if not messagebox.askyesno("Update Anti-AFK",
+                                       f"The bot is running. Stop it and update to {self.updates.update['version']}?"
+                                       "\n\nIt keeps running until the update is downloaded. The app then closes "
+                                       "and opens again by itself in a few seconds. Your settings and match "
+                                       "history are kept."):
+                return
+        self.start_install(may_stop_bot=running)
+
+    def start_install(self, may_stop_bot=False):
+        """Update now, or as soon as the download is done. may_stop_bot: the user agreed to stop
+        the running bot for it. The bot keeps running until the update actually installs, so a
+        download that fails doesn't leave it stopped."""
+        if not self.updates.can_update():
             return
-        self.updating = True
-        bot.stop()
-        self.update_chip.configure(text="  Downloading update…  ")
-        print(f"Downloading version {version}...")
+        self.update_may_stop_bot = may_stop_bot
+        action = self.updates.request_install()
+        if action == 'install':
+            self.install_update()
+        elif action == 'download':
+            self.download_update()
+        elif self.updates.state == updater.DOWNLOADING:
+            print(f"Version {self.updates.update['version']} installs as soon as it's downloaded.")
+        self.show_update()
+
+    def download_update(self):
+        """Download the update in the background (one download at a time)."""
+        if not self.updates.start_download():
+            return
+        update = self.updates.update
+        print(f"Downloading version {update['version']} in the background...")
 
         def progress(fraction):
-            self.root.after(0, lambda: self.update_chip.configure(
-                text=f"  Downloading update… {fraction:.0%}  "))
+            self.root.after(0, self.update_progress, fraction)
 
         def run():
             try:
-                updater.install(self.update, progress)
-            except (OSError, ValueError, zipfile.BadZipFile) as e:
-                self.root.after(0, self.update_failed, e)
-                return
-            print("Installing the update. The app reopens in a few seconds.")
-            self.root.after(800, self.on_close)
+                work, problem = updater.download(update, progress), None
+            except Exception as e:  # anything: the chip must never stay on "Downloading…"
+                work, problem = None, e
+            self.root.after(0, self.update_downloaded, work, problem)
         threading.Thread(target=run, daemon=True).start()
+        self.show_update()
 
-    def update_failed(self, problem):
-        self.updating = False
-        self.update_chip.configure(text=f"  ⬆ Update to {self.update['version']}  ")
-        print(f"Couldn't update: {problem}")
-        messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also download it "
-                                         f"yourself from {updater.RELEASES_PAGE}")
+    def update_progress(self, fraction):
+        self.updates.progress(fraction)
+        self.show_update()
+
+    def update_downloaded(self, work, problem):
+        version = self.updates.update['version']
+        if problem:
+            asked = self.updates.download_failed()
+            self.show_update()
+            problem = updater.problem_text(problem)
+            print(f"Couldn't download the update: {problem}")
+            if asked:  # a download the app started by itself fails quietly: the chip retries
+                messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also "
+                                                 f"download it yourself from {updater.RELEASES_PAGE}")
+            return
+        # Install now only if the user asked, and the bot isn't running or they agreed to stop it.
+        running = bot.is_started() and not getattr(self, 'update_may_stop_bot', False)
+        if self.updates.download_done(work, bot_running=running):
+            self.install_update()
+        else:
+            print(f"Version {version} is downloaded. Click \"Restart to update\" at the top to install it.")
+        self.show_update()
+
+    def install_update(self):
+        """Start the swap script and close; the new version opens by itself. Only reached after
+        the user asked to update (and agreed to stop the bot if it runs)."""
+        if bot.is_started():
+            bot.stop()
+        try:
+            updater.apply(self.updates.work)
+        except Exception as e:  # anything: the chip must never stay on "Updating…"
+            # Back to "Restart to update", or to "Update to" when the download is gone.
+            self.updates.install_failed(download_kept=updater.downloaded(self.updates.update) is not None)
+            self.show_update()
+            problem = updater.problem_text(e)
+            print(f"Couldn't update: {problem}")
+            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also download it "
+                                             f"yourself from {updater.RELEASES_PAGE}")
+            return
+        print("Installing the update. The app reopens in a few seconds.")
+        self.show_update()
+        self.root.after(800, self.on_close)
 
     def on_close(self):
         self.save_settings()
         bot.stop()
-        stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
+        if getattr(self, 'sharing_started', False):
+            stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
         self.hotkeys.stop()
         self.root.destroy()
 
