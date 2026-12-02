@@ -5,6 +5,7 @@ Pillow==13.0.0
 PyDirectInput==1.0.4
 pynput==1.8.2
 rapidocr-onnxruntime==1.4.4
+certifi==2026.11.20       # root certificates for HTTPS on PCs whose Windows lacks some (net.py)
 
 # Transitive runtime dependencies
 colorama==0.4.6

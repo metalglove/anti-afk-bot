@@ -39,6 +39,7 @@ import urllib.error
 import urllib.request
 
 import local_db
+import net
 
 # The public server; ANTIAFK_STATS_URL overrides it (local testing), and an empty value turns sharing off.
 DEFAULT_SERVER_URL = 'https://reverseboost.me'
@@ -143,7 +144,7 @@ def request(method, path, body=None, identity=None, timeout=TIMEOUT):
     req = urllib.request.Request(SERVER_URL + path, data=data if body is not None else None,
                                  headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with net.urlopen(req, timeout=timeout) as response:
             return json.loads(response.read() or b'{}')
     except urllib.error.HTTPError as e:
         try:

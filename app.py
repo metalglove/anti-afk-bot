@@ -1684,6 +1684,9 @@ def self_test():
     if not bo6_profile or not bot.load_rules(bo6_profile)['screens']:
         raise SystemExit("Black Ops 6 rules profile is missing or empty.")
     check_local_data()
+    import net
+    if net.bundled_certificates() < 50:  # Mozilla's list has over 100: the file must be in the build
+        raise SystemExit("The bundled root certificates (certifi) are missing from the build.")
     root = ctk.CTk()  # the window toolkit and its theme files load
     icon = os.path.join(getattr(sys, '_MEIPASS', HERE), 'assets', 'icon.ico')
     root.iconbitmap(icon)
