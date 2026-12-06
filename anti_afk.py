@@ -530,13 +530,17 @@ def read_image(image, rect, captured_at):
 BIG_TEXT = 0.8  # text at least this fraction of the biggest match's height counts as "big"
 
 
-def find_text(read, phrase, *, leftmost=False):
+def find_text(read, phrase, *, leftmost=False, exact=False):
     """Screen position of the OCR item that best matches `phrase`, or None.
     Prefers the biggest text (the big play button, not a small tag on a mode tile that
-    says the same), then an item that is just that phrase over one that contains it."""
+    says the same), then an item that is just that phrase over one that contains it.
+    exact: only an item that is the phrase alone (punctuation aside), e.g. the UPDATE
+    button and not the bigger UPDATE AVAILABLE title above it."""
     pattern = phrase_pattern(phrase)
     matches = []
     for text, pos, _, height in read['items']:
+        if exact and _letters(text) != _letters(phrase):
+            continue
         m = pattern.search(text)
         if m:
             extra = len(text) - (m.end() - m.start())  # how much else is in this item
@@ -553,7 +557,8 @@ def find_text(read, phrase, *, leftmost=False):
 def screen_click_target(read, screen):
     anchor = screen.get('click_right_of')
     if not anchor:
-        return find_text(read, screen['click'], leftmost=screen.get('click_leftmost', False))
+        return find_text(read, screen['click'], leftmost=screen.get('click_leftmost', False),
+                         exact=screen.get('click_exact', False))
     anchor_pattern = phrase_pattern(anchor)
     target_pattern = phrase_pattern(screen['click'])
     items = read['items']
@@ -798,7 +803,9 @@ def save_session(close=False):
 # and ends at VICTORY / DEFEAT, a kick, or the main menu. Finished matches are saved
 # in afk.db (local_db.py; not in test runs), so the total time adds up across runs.
 # Older versions wrote matches.csv; migrate_history() moves it into afk.db once.
+# A playlist update throws the game out of a match to the "UPDATE AVAILABLE" screen.
 MATCH_END_SCREENS = {'victory': 'victory', 'defeat': 'defeat', 'kicked': 'kicked',
+                     'update_available': 'left',
                      'report_victory': 'victory', 'report_defeat': 'defeat', 'report': 'over',
                      'main_menu': 'left', 'main_menu_hardcore': 'left',
                      'searching': 'left'}

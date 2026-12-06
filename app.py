@@ -419,7 +419,7 @@ class FlowDiagram:
         'report': (270, 165, "Match report", "press ESC"),
         'play': (450, 165, "PLAYING", "move, look, shoot"),
         'resume': (630, 165, "Resuming", "wait 1.5s"),
-        'kicked': (90, 280, "Kicked", "click EXIT"),
+        'kicked': (90, 280, "Kicked / update", "click EXIT / UPDATE"),
         'over': (270, 280, "Match over", "input paused"),
         'pause_menu': (450, 280, "In-game menu", "press ESC"),
         'menu': (630, 280, "Unknown / store", "send nothing"),
@@ -433,7 +433,8 @@ class FlowDiagram:
             (bot.NOT_FOCUSED, "Not focused"), (bot.STOPPED, "Stopped (F9)")]
     SCREEN_NODE = {'lobby_found': 'lobby', 'victory': 'over', 'defeat': 'over', 'tie': 'over',
                    'best_play': 'over', 'post_match': 'over', 'main_menu_hardcore': 'main_menu',
-                   'report_victory': 'report', 'report_defeat': 'report'}
+                   'report_victory': 'report', 'report_defeat': 'report',
+                   'update_available': 'kicked'}
     BO6_NODES = {
         'multiplayer_lobby': (90, 50, "Multiplayer lobby", "Find a Match"),
         'quick_play': (270, 50, "Quick Play", "prefer Face Off Moshpit"),
