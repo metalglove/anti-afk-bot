@@ -309,6 +309,32 @@ class GameProfiles(unittest.TestCase):
         self.assertEqual(screen['match_result'], 'kicked')
         self.assertEqual(anti_afk.find_text(read, screen['click']), (1236, 1240))
 
+    def test_mw4_playlist_update_clicks_update_and_ends_the_match_as_left(self):
+        rules = anti_afk.load_rules()
+        read = {'text': 'PROCEED WITH SYNC | UPDATE AVAILABLE | An update is ready to be applied. | > UPDATE',
+                'items': [('UPDATE AVAILABLE', (595, 428), 0.99, 34),
+                          ('An update is ready to be applied.', (590, 475), 0.97, 18),
+                          ('> UPDATE', (530, 546), 0.95, 20)]}
+        screen, danger = anti_afk.classify(read, screen_rules=rules)
+        self.assertIsNone(danger)
+        self.assertEqual(screen['name'], 'update_available')
+        self.assertEqual(anti_afk.screen_action(screen), 'click UPDATE')
+        # The button, not the bigger title above it.
+        self.assertEqual(anti_afk.screen_click_target(read, screen), (530, 546))
+        self.assertEqual(screen['match_result'], 'left')
+        self.assertFalse(screen['pre_match'])  # a match that just ended still waits for the lobby
+        without_button = {**read, 'items': read['items'][:2]}
+        self.assertIsNone(anti_afk.screen_click_target(without_button, screen))
+        # An update in the middle of a match ends it, unshared, and isn't counted.
+        with (patch.object(anti_afk, 'match', {'start': 10, 'over_at': None}),
+              patch.object(anti_afk, 'stats', {'matches': 0, 'match_time': 0}),
+              patch.object(anti_afk, 'DRY_RUN', True),
+              patch.object(anti_afk.time, 'time', return_value=70)):
+            anti_afk._track_match(anti_afk.SCREEN, screen)
+            self.assertIsNone(anti_afk.match['start'])
+            self.assertEqual(anti_afk.stats['matches'], 0)
+            self.assertEqual(anti_afk.stats['last_match'], ('left', 60))
+
     def test_classification_uses_the_selected_profiles_order(self):
         read = {'text': 'SCOREBOARD | CONTINUE', 'items': []}
         specific = {'if_seen': ['SCOREBOARD', 'CONTINUE'], 'name': 'post_game'}
