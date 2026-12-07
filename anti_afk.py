@@ -1308,12 +1308,12 @@ def _window_image(hwnd):
 
 def _show_scoreboard(config, hwnd, key, keep_going, menu_ok=False):
     """Hold the scoreboard key, take the screenshots, let go, and close the scoreboard
-    again if the game toggles it. Returns the screenshots."""
+    again if the game toggles it. Returns the screenshots.
+    keep_going(closing=True) must allow closing it even in a menu: the scoreboard can show
+    the mouse cursor, which pauses input (and lets go of the key) partway through. Left
+    open, it would sit there as an unknown menu until the game kicks for inactivity."""
     shots = []
-    if menu_ok:
-        inputs.press(key, menu_ok=True)
-    else:
-        inputs.press(key)
+    pressed = inputs.press(key, menu_ok=True) if menu_ok else inputs.press(key)
     try:
         if wait(config['open_delay']):
             for i in range(config['captures']):
@@ -1329,13 +1329,13 @@ def _show_scoreboard(config, hwnd, key, keep_going, menu_ok=False):
     # Games set to toggle the scoreboard keep it open after the key is let go: check, and
     # press the key once more to close it.
     for _ in range(2):
-        if not (shots and wait(config['open_delay']) and keep_going(closing=True)):
+        if not (pressed and wait(config['open_delay']) and keep_going(closing=True)):
             break
         image = _window_image(hwnd)
         if image is None or not scoreboard_open(image, config):
             break
         print(f"   The scoreboard stayed open; pressing {str(config['key']).upper()} again to close it.")
-        hold([key], 0.08, menu_ok)
+        hold([key], 0.08, menu_ok=True)
     return shots
 
 
@@ -1351,7 +1351,8 @@ def read_scoreboard(match_start):
     hwnd = game_hwnd
 
     def in_game(closing=False):
-        return (is_active() and hwnd and game_hwnd == hwnd and _user32().GetForegroundWindow() == hwnd
+        return (is_active(menu_ok=closing) and hwnd and game_hwnd == hwnd
+                and _user32().GetForegroundWindow() == hwnd
                 and (closing or match['start'] == match_start))
 
     shots = _show_scoreboard(config, hwnd, key, in_game)
@@ -1677,12 +1678,14 @@ class InputState:
         self._buttons = {}
 
     def press(self, key, menu_ok=False):
+        """Hold `key`; returns False if input isn't allowed right now (nothing was sent)."""
         with self._lock:
             if not is_active(menu_ok):
-                return
+                return False
             if self._keys.get(key, 0) == 0:
                 kb.press(key)
             self._keys[key] = self._keys.get(key, 0) + 1
+            return True
 
     def release(self, key):
         with self._lock:
