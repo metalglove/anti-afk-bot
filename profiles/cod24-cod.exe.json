@@ -37,7 +37,7 @@
       "click_delay": 0,
       "pre_match": true
     },
-    {"name": "kicked", "if_seen": ["NOTICE", "KICKED FOR INACTIVITY"], "click": "EXIT", "pre_match": true, "match_result": "kicked"},
+    {"name": "kicked", "if_seen": ["NOTICE", "KICKED FOR INACTIVITY"], "click": "EXIT", "modal": true, "pre_match": true, "match_result": "kicked"},
     {"name": "killcam", "if_seen": ["KILLCAM", "KILLED BY"], "in_match": true},
     {"name": "loading_map", "if_seen": ["LOADING MAP"], "pre_match": true, "in_match": true},
     {"name": "match_lobby", "if_seen": ["VOTING IN PROGRESS"], "pre_match": true, "in_match": true},
