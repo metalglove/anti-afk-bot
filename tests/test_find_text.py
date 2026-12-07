@@ -309,6 +309,50 @@ class GameProfiles(unittest.TestCase):
         self.assertEqual(screen['match_result'], 'kicked')
         self.assertEqual(anti_afk.find_text(read, screen['click']), (1236, 1240))
 
+    def test_kick_notice_is_clicked_even_with_store_tiles_on_the_menu_behind_it(self):
+        # Made-up read: the kick notice over a main menu that shows a Battle Pass tile.
+        main_menu = {'text': 'QUICK PLAY | FEATURED | BATTLE PASS | Get the Battle Pass',
+                     'items': [('QUICK PLAY', (300, 200), 0.99, 40), ('BATTLE PASS', (1500, 300), 0.98, 30)]}
+        notice = {**main_menu, 'text': main_menu['text'] + ' | You were kicked for inactivity | EXIT',
+                  'items': [*main_menu['items'], ('EXIT', (960, 700), 0.99, 30)]}
+        black_ops_6 = {**notice, 'text': 'NOTICE | ' + notice['text']}
+        for rules, read in ((anti_afk.load_rules(), notice),
+                            (anti_afk.load_rules(anti_afk.profile_path('cod24-cod.exe')), black_ops_6)):
+            screen, danger = anti_afk.classify(read, screen_rules=rules)
+            self.assertEqual(screen['name'], 'kicked')
+            self.assertIsNone(danger)
+            self.assertEqual(anti_afk.screen_click_target(read, screen), (960, 700))
+        # Without the notice the store tile still keeps the bot from clicking the menu.
+        screen, danger = anti_afk.classify(main_menu, screen_rules=anti_afk.load_rules())
+        self.assertEqual((screen['name'], danger), ('main_menu', 'BATTLE PASS'))
+        with (patch.object(anti_afk, 'rules', anti_afk.load_rules()),
+              patch.object(anti_afk, 'started', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'stop_event', Mock(is_set=lambda: False)),
+              patch.object(anti_afk, 'running', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'focused', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'menu_reason', return_value='mouse cursor is showing')):
+            self.assertEqual(anti_afk.detect(notice)[:2], (anti_afk.SCREEN, 'kicked (clicking EXIT)'))
+            self.assertEqual(anti_afk.detect(main_menu)[:2],
+                             (anti_afk.MENU, "'BATTLE PASS' on screen: never clicking here"))
+
+    def test_a_skipped_click_says_why_once(self):
+        screen = {'name': 'kicked', 'click': 'EXIT', 'press': None, 'click_delay': 0}
+        read = {'time': 11, 'items': [('EXIT', (20, 30), 0.99, 10)]}
+        reader = Mock(max_age=Mock(return_value=5), fresh=Mock(return_value=read))
+        with (patch.object(anti_afk, 'reader', reader),
+              patch.object(anti_afk, 'wait', return_value=True),
+              patch.object(anti_afk, 'running', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'focused', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'rules', {}),
+              patch.object(anti_afk, 'menu_reason', return_value=''),
+              patch.object(anti_afk, 'classify', return_value=(screen, None)),
+              patch.object(anti_afk, 'click_skipped', {}),
+              patch.object(anti_afk.time, 'monotonic', return_value=12),
+              patch('builtins.print') as printed):
+            self.assertFalse(anti_afk.click_screen(screen, 10))
+            self.assertFalse(anti_afk.click_screen(screen, 10))
+        printed.assert_called_once_with("   Didn't click on 'kicked': the mouse cursor is hidden.")
+
     def test_mw4_playlist_update_clicks_update_and_ends_the_match_as_left(self):
         rules = anti_afk.load_rules()
         read = {'text': 'PROCEED WITH SYNC | UPDATE AVAILABLE | An update is ready to be applied. | > UPDATE',

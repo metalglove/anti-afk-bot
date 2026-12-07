@@ -351,8 +351,10 @@ def menu_reason():
 # screen is and what to click, by the words on it, e.g.
 #   {"name": "kicked", "if_seen": ["KICKED FOR INACTIVITY"], "click": "EXIT"}
 # Nothing is clicked while any "never_click_if_seen" word (STORE, PURCHASE...)
-# is on screen. Rules with "in_match": true are also checked during a match
-# (every MATCH_READ_INTERVAL s, no cursor needed) and pause input while they match,
+# is on screen, except on a "modal": true dialog (the kick notice), whose button is in
+# front of whatever store tiles the menu behind it shows. Rules with "in_match": true
+# are also checked during a match (every MATCH_READ_INTERVAL s, no cursor needed) and
+# pause input while they match,
 # e.g. the VICTORY / DEFEAT banner at the end of a match. No per-resolution setup: the words are found wherever they are.
 RULES_FILE = os.path.join(APP_DIR, 'rules.json')
 PROFILES_DIR = os.path.join(APP_DIR, 'profiles')
@@ -621,7 +623,9 @@ def has_gameplay_hud(read):
 
 def classify(read, in_match=False, *, screen_rules=None):
     """Which rule matches a read: (screen rule or None, danger word or None).
-    in_match: only consider rules marked "in_match" (no cursor is showing)."""
+    in_match: only consider rules marked "in_match" (no cursor is showing).
+    A "modal" rule is a dialog in front of everything else (the kick notice): store words
+    on the menu behind it don't stop its button from being clicked."""
     if read is None:
         return None, None
     screen_rules = rules if screen_rules is None else screen_rules
@@ -635,7 +639,7 @@ def classify(read, in_match=False, *, screen_rules=None):
         if screen['if_seen'] and all(seen(read, p) for p in screen['if_seen']):
             if screen.get('require_click_target') and screen_click_target(read, screen) is None:
                 continue
-            return screen, danger
+            return screen, None if screen.get('modal') else danger
     return None, danger
 
 
@@ -696,6 +700,9 @@ class ScreenReader:
 reader = ScreenReader()
 
 
+click_skipped = {}  # screen name -> why its last click was skipped (printed once)
+
+
 def click_screen(screen, seen_at):
     """Confirm the screen and return whether an action was sent or simulated."""
     delay = screen.get('click_delay')
@@ -722,7 +729,16 @@ def click_screen(screen, seen_at):
         return False
     current, danger = classify(read)
     if current is not screen or danger or not (rules.get('ocr_menus') or menu_reason()):
-        return False  # the screen changed while we waited
+        # The screen changed while we waited. Say so once, so a screen that never gets
+        # clicked shows why in the log.
+        why = (f"'{danger}' is on screen" if danger and current is screen else
+               'the mouse cursor is hidden' if current is screen else
+               f"the next read showed {current['name'] if current else 'something else'}")
+        if click_skipped.get(screen['name']) != why:
+            click_skipped[screen['name']] = why
+            print(f"   Didn't click on '{screen['name']}': {why}.")
+        return False
+    click_skipped.pop(screen['name'], None)
     if screen['press']:
         key = screen['press'].upper()
         if DRY_RUN:
