@@ -1216,11 +1216,11 @@ class ScoreboardTiming(unittest.TestCase):
             self.assertFalse(anti_afk.scoreboard_due(anti_afk.PLAYING, anti_afk.RESUMING, 10))
             self.assertFalse(anti_afk.scoreboard_due(anti_afk.PLAYING, anti_afk.PLAYING, 1))
 
-    def read_with(self, full_reads, region=None):
+    def read_with(self, full_reads, region=None, is_active=lambda menu_ok=False: True):
         """Run read_scoreboard; the full-screen reads (ocr_boxes) answer full_reads in turn."""
         anti_afk.match.update(start=1000.0, scoreboard='reading')
         user32 = types.SimpleNamespace(GetForegroundWindow=lambda: 7)
-        with (patch.object(anti_afk, 'inputs') as inputs, patch.object(anti_afk, 'is_active', return_value=True),
+        with (patch.object(anti_afk, 'inputs') as inputs, patch.object(anti_afk, 'is_active', side_effect=is_active),
               patch.object(anti_afk, 'wait', return_value=True), patch.object(anti_afk, '_user32', return_value=user32),
               patch.object(anti_afk, 'window_client_rect', return_value=(0, 0, *self.BOARD['size'])),
               patch.object(anti_afk, 'grab', return_value=screenshot(self.BOARD)),
@@ -1250,6 +1250,24 @@ class ScoreboardTiming(unittest.TestCase):
         self.assertEqual(inputs.press.call_count, 2)
         self.assertEqual(inputs.release.call_count, 2)
         self.assertEqual(len(anti_afk.match['players']), 12)
+
+    def test_closes_a_scoreboard_that_showed_the_mouse_cursor(self):
+        # The cursor came up with the scoreboard: the bot is in a menu now (input paused, the
+        # key let go) and takes no screenshots, but still closes the scoreboard it opened.
+        inputs, _, _ = self.read_with([self.FULL, self.CLOSED], is_active=lambda menu_ok=False: menu_ok)
+        self.assertEqual([c.args for c in inputs.press.call_args_list],
+                         [(anti_afk.Key.tab,), (anti_afk.Key.tab, True)])
+        self.assertEqual((anti_afk.match['scoreboard'], anti_afk.match['tries']), (None, 1))  # tried again later
+
+    def test_does_not_close_what_it_never_opened(self):
+        anti_afk.match.update(start=1000.0, scoreboard='reading')
+        with (patch.object(anti_afk, 'inputs') as inputs, patch.object(anti_afk, 'wait', return_value=True),
+              patch.object(anti_afk, '_window_image') as image):
+            inputs.press.return_value = False  # input was paused before the key went out
+            self.assertEqual(anti_afk._show_scoreboard(anti_afk.scoreboard_config(), 7, anti_afk.Key.tab,
+                                                       lambda closing=False: closing), [])
+        image.assert_not_called()
+        inputs.press.assert_called_once()
 
     def test_tries_again_when_the_scoreboard_did_not_open(self):
         self.read_with([self.CLOSED] * 4)
