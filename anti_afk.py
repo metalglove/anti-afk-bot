@@ -520,6 +520,7 @@ def read_image(image, rect, captured_at):
     items = [(text, (round(left + x), round(top + y)), c, h) for text, (x, y), c, h in ocr(image)]
     read = {'time': captured_at, 'items': items, 'bounds': rect,
             'text': ' | '.join(text for text, *_ in items)}
+    reread_click_target(read, image)
     if rules.get('gameplay_hud') and not has_gameplay_hud(read) and classify(read) == (None, None):
         # The full-frame OCR resize can erase small compass labels. Re-read the upper-left HUD.
         crop = image.crop((0, 0, round(width * 0.19), round(height * 0.14)))
@@ -527,6 +528,28 @@ def read_image(image, rect, captured_at):
                      for text, (x, y), confidence, size in ocr(crop)]
         read['gameplay_hud'] = has_gameplay_hud({'items': hud_items, 'bounds': rect})
     return read
+
+
+def reread_click_target(read, image):
+    """A screen was recognized but its button wasn't read (MW4's kick notice draws EXIT on a
+    striped highlight that whole-frame OCR misses in a small window): read the area around
+    the screen's text again, enlarged, and add what it finds to the read."""
+    screen, _ = classify(read)
+    if not screen or not screen['click'] or screen_click_target(read, screen) is not None:
+        return
+    anchors = [(pos, height) for text, pos, _, height in read['items']
+               if any(phrase_pattern(p).search(text) for p in screen['if_seen'])]
+    if not anchors:
+        return
+    left, top, width, height = read['bounds']
+    (x, y), text_height = max(anchors, key=lambda a: a[0][1])  # the lowest: buttons come last
+    x, y = x - left, y - top
+    box = (max(0, x - 0.25 * width), max(0, y - text_height),
+           min(width, x + 0.25 * width), min(height, y + 0.25 * height))
+    found = [(text, (round(left + px), round(top + py)), 1.0, text_height)
+             for text, (px, py) in ocr_region(image, box, text_height / 2)]  # at least 2x
+    read['items'] = read['items'] + found
+    read['text'] = ' | '.join(text for text, *_ in read['items'])
 
 
 BIG_TEXT = 0.8  # text at least this fraction of the biggest match's height counts as "big"
@@ -738,7 +761,6 @@ def click_screen(screen, seen_at):
             click_skipped[screen['name']] = why
             print(f"   Didn't click on '{screen['name']}': {why}.")
         return False
-    click_skipped.pop(screen['name'], None)
     if screen['press']:
         key = screen['press'].upper()
         if DRY_RUN:
@@ -750,12 +772,16 @@ def click_screen(screen, seen_at):
             return False
         stats['clicks'] += 1
         print(f"Pressed {key} on screen '{screen['name']}'.")
+        click_skipped.pop(screen['name'], None)
         if wait(READ_AFTER_CLICK):
             reader.read_soon()
         return True
     pos = screen_click_target(read, screen)
     if pos is None:
-        print(f"Screen '{screen['name']}': couldn't find '{screen['click']}' to click.")
+        why = f"couldn't find '{screen['click']}' to click"
+        if click_skipped.get(screen['name']) != why:
+            click_skipped[screen['name']] = why
+            print(f"Screen '{screen['name']}': {why}.")
         return False
     x, y = pos
     if DRY_RUN:
@@ -767,6 +793,7 @@ def click_screen(screen, seen_at):
         return False
     stats['clicks'] += 1
     print(f"Clicked '{screen['click']}' at {x},{y} on screen '{screen['name']}'.")
+    click_skipped.pop(screen['name'], None)
     if wait(READ_AFTER_CLICK):
         reader.read_soon()  # see what the click led to without waiting the full interval
     return True

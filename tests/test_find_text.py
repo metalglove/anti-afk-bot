@@ -335,6 +335,50 @@ class GameProfiles(unittest.TestCase):
             self.assertEqual(anti_afk.detect(main_menu)[:2],
                              (anti_afk.MENU, "'BATTLE PASS' on screen: never clicking here"))
 
+    def test_kick_notice_rereads_the_dialog_when_exit_was_missed(self):
+        # Made-up frame: whole-frame OCR read the notice but not EXIT on its striped highlight.
+        items = [('NOTICE', (1420, 1110), 1.0, 30), ('Kicked for inactivity.', (1450, 1160), 0.95, 21)]
+        read = {'time': 1, 'items': list(items), 'bounds': (1000, 700, 1920, 1080),
+                'text': ' | '.join(t for t, *_ in items)}
+        image = object()
+        with (patch.object(anti_afk, 'rules', anti_afk.load_rules()),
+              patch.object(anti_afk, 'ocr_region', return_value=[('EXIT', (420, 505))]) as region):
+            anti_afk.reread_click_target(read, image)
+            screen, _ = anti_afk.classify(read)
+        args = region.call_args.args
+        self.assertIs(args[0], image)
+        left, top, right, bottom = args[1]
+        self.assertTrue(left < 450 < right and top < 460 < bottom)  # around the message, in the window
+        self.assertEqual(screen['name'], 'kicked')
+        self.assertEqual(anti_afk.screen_click_target(read, screen), (1420, 1205))
+
+    def test_a_button_that_was_read_is_not_read_again(self):
+        read = {'time': 1, 'items': [('Kicked for inactivity.', (450, 460), 0.95, 21),
+                                     ('EXIT', (420, 505), 0.99, 21)],
+                'bounds': (0, 0, 1920, 1080), 'text': 'Kicked for inactivity. | EXIT'}
+        with (patch.object(anti_afk, 'rules', anti_afk.load_rules()),
+              patch.object(anti_afk, 'ocr_region') as region):
+            anti_afk.reread_click_target(read, object())
+        region.assert_not_called()
+
+    def test_a_missing_button_is_logged_once(self):
+        screen = {'name': 'kicked', 'click': 'EXIT', 'press': None, 'click_delay': 0}
+        read = {'time': 11, 'items': [('Kicked for inactivity.', (20, 30), 0.99, 10)]}
+        reader = Mock(max_age=Mock(return_value=5), fresh=Mock(return_value=read))
+        with (patch.object(anti_afk, 'reader', reader),
+              patch.object(anti_afk, 'wait', return_value=True),
+              patch.object(anti_afk, 'running', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'focused', Mock(is_set=lambda: True)),
+              patch.object(anti_afk, 'rules', {}),
+              patch.object(anti_afk, 'menu_reason', return_value='mouse cursor is showing'),
+              patch.object(anti_afk, 'classify', return_value=(screen, None)),
+              patch.object(anti_afk, 'click_skipped', {}),
+              patch.object(anti_afk.time, 'monotonic', return_value=12),
+              patch('builtins.print') as printed):
+            self.assertFalse(anti_afk.click_screen(screen, 10))
+            self.assertFalse(anti_afk.click_screen(screen, 10))
+        printed.assert_called_once_with("Screen 'kicked': couldn't find 'EXIT' to click.")
+
     def test_a_skipped_click_says_why_once(self):
         screen = {'name': 'kicked', 'click': 'EXIT', 'press': None, 'click_delay': 0}
         read = {'time': 11, 'items': [('EXIT', (20, 30), 0.99, 10)]}
