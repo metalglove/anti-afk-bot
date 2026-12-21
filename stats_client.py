@@ -16,7 +16,8 @@ On by default; the user can turn off "Share with the leaderboard" in Settings. W
   at the next start with what it had at its last match.
 - While the app is open, a heartbeat tells the server every 30 s what the bot is doing
   (state, game, match and session start, matches this session), so the maintainer can
-  see who is AFKing right now. The server doesn't store it.
+  see who is AFKing right now. The server doesn't store that. It also has the app version
+  and an ID of this PC (pc_id.py), which the server does keep.
 - Matches played before sharing was on, or while it was off (including those imported
   from an old matches.csv), are queued too and go out in the same batches
   (queue_backlog); CSV ones are marked from_csv and have no scoreboard names.
@@ -40,6 +41,7 @@ import urllib.request
 
 import local_db
 import net
+import pc_id
 
 # The public server; ANTIAFK_STATS_URL overrides it (local testing), and an empty value turns sharing off.
 DEFAULT_SERVER_URL = 'https://reverseboost.me'
@@ -687,6 +689,8 @@ def heartbeat_payload():
     data = {**STOPPED_PRESENCE, **(_presence() if _presence else {})}
     payload = {key: data[key] for key in STOPPED_PRESENCE}
     payload['app_version'] = app_version()
+    if pc_id.pc_id():  # a hash, never the GUID itself
+        payload['device'] = pc_id.pc_id()
     return payload
 
 

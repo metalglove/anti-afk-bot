@@ -622,6 +622,9 @@ class Heartbeat(TempFiles):
         self.addCleanup(stats_client._heartbeat.update, next_at=0.0, kind=None, strict=False)
         self.sent = []
         self.reply = {'ok': True, 'interval': 30}
+        p = patch.object(stats_client.pc_id, 'pc_id', return_value=None)  # not this PC's own
+        self.pc_id = p.start()
+        self.addCleanup(p.stop)
 
     def fake(self, method, path, body=None, identity=None, timeout=None):
         self.sent.append((path, body, timeout))
@@ -632,6 +635,11 @@ class Heartbeat(TempFiles):
     def tick(self, now):
         with patch.object(stats_client, 'request', side_effect=self.fake):
             return stats_client.heartbeat_tick(now)
+
+    def test_payload_has_the_pc(self):
+        self.pc_id.return_value = 'a' * 64
+        self.tick(1000)
+        self.assertEqual(self.sent[0][1]['device'], 'a' * 64)
 
     def test_payload_is_the_bot_state(self):
         self.assertTrue(self.tick(1000))

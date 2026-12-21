@@ -38,7 +38,9 @@ result, the names and teams on its scoreboard (the bot opens the scoreboard with
 for a moment), and each AFK session (Start to Stop). Matches you played before are sent
 too. While the app is open, it also tells the server every 30 seconds what the bot is
 doing (its state, the game, when the current match and session started, and the matches
-this session) and the app version. If you import your Activision data export, only the
+this session), the app version and an ID of your PC. That ID is a scrambled form
+(SHA-256) of the number Windows gave your PC; it can't be turned back into that number.
+If you import your Activision data export, only the
 skill rating of matches the leaderboard already has is sent; the export itself stays on
 your computer.
 

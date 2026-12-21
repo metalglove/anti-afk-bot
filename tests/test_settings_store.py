@@ -256,6 +256,19 @@ class AppNotice(TempFolder):
         self.app.start_sharing_client()  # only ever once
         self.assertEqual(self.events.count('start'), 1)
 
+    def test_who_saw_the_old_notice_sees_it_once_more(self):
+        local_db.set_meta('share_notice_shown', 1)  # by a version that didn't send the PC's ID
+        self.app.share_notice_shown = True
+        self.assertFalse(app.pc_notice_due(sharing_on=False))
+        loop = FakeLoop()
+        due = lambda: app.pc_notice_due(sharing_on=True)  # noqa: E731
+        app.start_sharing(due, self.app.show_share_notice, self.app.start_sharing_client, loop.after)
+        self.assertEqual(self.events, [])  # nothing is sent before it's closed
+        loop.run()
+        self.assertEqual(self.events, [('dialog', True, 1), 'start'])
+        self.assertFalse(due())
+        self.assertIn('ID of this PC', self.dialogs.showinfo.call_args.args[1])
+
 
 if __name__ == '__main__':
     unittest.main()

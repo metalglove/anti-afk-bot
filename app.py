@@ -46,6 +46,8 @@ SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboar
                 "\u2022 while the app is open, a heartbeat every 30 seconds with what the bot is doing "
                 "(its state, the game, when the current match and session started, matches this "
                 "session) and the app version\n"
+                "\u2022 an ID of this PC: a scrambled form of the number Windows gave it, which can't be "
+                "turned back into that number\n"
                 "\u2022 if you import your Activision data export: only the skill rating of the "
                 "matches the leaderboard already has (the export stays on this computer)\n\n"
                 "On the public leaderboard you show up under a random name. The names on the "
@@ -97,9 +99,23 @@ class QueueWriter:
         pass
 
 
+PC_NOTICE = 'pc_notice_shown'  # in afk.db's meta table: the notice was shown since it mentions the PC's ID
+
+
 def share_notice_due(settings, sharing_on):
     """True once per install: the first time the app starts with sharing on."""
     return bool(sharing_on) and not settings.get('share_notice_shown')
+
+
+def pc_notice_due(sharing_on):
+    """True once more for who saw the notice before the PC's ID was shared: nothing new is sent
+    before they were told."""
+    if not sharing_on:
+        return False
+    try:
+        return not local_db.get_meta(PC_NOTICE)
+    except local_db.sqlite3.Error:
+        return True
 
 
 HISTORY_PAGE_SIZE = 50
@@ -654,8 +670,8 @@ class App:
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
         # Nothing goes to the leaderboard before the user has closed the notice, if it's due.
-        start_sharing(lambda: share_notice_due({'share_notice_shown': self.share_notice_shown},
-                                               self.share_stats.get()),
+        start_sharing(lambda: (share_notice_due({'share_notice_shown': self.share_notice_shown}, self.share_stats.get())
+                               or pc_notice_due(self.share_stats.get())),
                       self.show_share_notice, self.start_sharing_client, self.root.after)
         self.poll()
 
@@ -1155,7 +1171,7 @@ class App:
                     "On by default. After each match, the result and the player names from its scoreboard "
                     "go to the public AntiAFK leaderboard, where you show up under a random name, not your "
                     "in-game name. Matches you played before, or while sharing was off, are sent too, in "
-                    "batches. Turn it off to stop sharing.", self.share_widget)
+                    "batches. A scrambled ID of this PC is sent along. Turn it off to stop sharing.", self.share_widget)
 
         if updater.is_app_build():
             setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts and "
@@ -1209,6 +1225,7 @@ class App:
         messagebox.showinfo("Share with the leaderboard", SHARE_NOTICE)
         self.share_notice_shown = True
         save_sharing('share_notice_shown', True)
+        save_sharing(PC_NOTICE, True)
         self.save_settings()
 
     def start_sharing_client(self):
