@@ -51,7 +51,7 @@ maintainer.
 
 ## Updates
 
-When a new version is out, the app downloads it in the background when it starts (a blue
+When a new version is out, the app downloads it from reverseboost.me in the background when it starts (a blue
 button at the top shows the progress). Once it's downloaded, the button says **Restart to
 update to ...**: click it and the app updates and restarts itself. It never restarts on its
 own, and asks first if the bot is running. Your settings and history are kept.
@@ -63,7 +63,7 @@ own, and asks first if the bot is running. Your settings and history are kept.
 | The bot does nothing in the game | Use Borderless or Windowed. If the game runs as administrator, run `AntiAFK.exe` as administrator too. |
 | A screen isn't recognized | **Screens → Read screen**, switch to the game, and send the text it shows to the maintainer. |
 | "Anti-AFK is already running" | Only one can run at a time. Use the window that's already open. |
-| The update didn't work | Download the newest ZIP and unzip it over your `AntiAFK` folder. |
+| The update didn't work | Try again later. If it keeps happening, message [@glovali on Twitter](https://x.com/glovali). |
 | Windows deletes the app | Some antivirus programs don't trust new apps. Download it again, or ask the maintainer. |
 
 Your match history is kept in `%LOCALAPPDATA%\AntiAFK`, separate from the app folder.

@@ -52,7 +52,7 @@ class Certificates(unittest.TestCase):
         reply.__enter__.return_value.read.return_value = b'{}'
         with patch.object(urllib.request, 'urlopen', return_value=reply) as urlopen:
             stats_client.request('GET', '/v1/challenge')
-            updater._get('https://api.github.com/repos/x/y/releases/latest')
+            updater._get('https://reverseboost.me/v1/app/latest')
         self.assertEqual(urlopen.call_count, 2)
         for call in urlopen.call_args_list:
             self.assertIs(call.kwargs['context'], net.ssl_context())

@@ -1,4 +1,4 @@
-"""HTTPS for the app (update checks on GitHub, the leaderboard server).
+"""HTTPS for the app (update checks and the leaderboard, both on our server).
 
 Python checks a site's certificate only against the root certificates already in Windows'
 store. A fresh or rarely used Windows doesn't have them all: browsers make Windows fetch a

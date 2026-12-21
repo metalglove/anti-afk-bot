@@ -1,8 +1,9 @@
-"""Updates the downloaded app (AntiAFK.exe) from GitHub Releases.
+"""Updates the downloaded app (AntiAFK.exe) from our own server.
 
-check() asks GitHub for the latest release and returns it if it's newer than this
-version. download() fetches its ZIP, checks its size (and SHA-256, when GitHub gives one)
-and unpacks it in the temp folder (the app does that in the background as soon as it finds
+check() asks the server for the latest release and returns it if it's newer than this
+version. The release is signed by its build: the version, size and SHA-256 only count if the
+signature fits RELEASE_KEY, so not even the server can make the app install something else.
+download() gets a short-lived link to its ZIP, checks its size and SHA-256 and unpacks it in the temp folder (the app does that in the background as soon as it finds
 the update; UpdateFlow decides when). apply() then starts a small script that waits for the
 app to close, puts the current version aside, copies the new files over the app folder
 (keeping settings.json, and an older version's matches.csv so the new version can import it;
@@ -10,6 +11,7 @@ the match history itself is in the AntiAFK folder under LOCALAPPDATA, outside th
 folder) and starts the new version. If copying fails it puts the old version back and starts
 that instead. Running from source (python app.py) has no version, so it never offers updates.
 """
+import base64
 import hashlib
 import json
 import os
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -28,10 +31,13 @@ try:
 except ImportError:
     VERSION = 'dev'
 
-REPO = 'metalglove/anti-afk-bot'
-RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
-LATEST_API = f'https://api.github.com/repos/{REPO}/releases/latest'
-ASSET_SUFFIX = '-windows.zip'
+SERVER = os.environ.get('ANTIAFK_UPDATE_URL', 'https://reverseboost.me').rstrip('/')  # overridden for local testing
+# Public half of the key that signs releases (Ed25519). Every installed app only accepts
+# releases signed with this key, so changing it means updating everyone with the old key first.
+RELEASE_KEY = 'F54WFQs6KM5qQ209eZhx47PDPoicVsmELbAiebq3Rm8='
+RELEASE_PURPOSE = 'antiafk-release-v1'  # part of what is signed; the same in anti-afk-server
+HELP = "message @glovali on Twitter (https://x.com/glovali)"  # who to ask when updating doesn't work
+MAX_REPLY = 64 * 1024
 EXE_NAME = 'AntiAFK.exe'
 KEEP_FILES = ('settings.json', 'matches.csv')  # the user's own files, never replaced
 TIMEOUT = 15
@@ -158,9 +164,27 @@ def parse_version(text):
     return tuple(int(part or 0) for part in m.groups()) if m else None
 
 
-def _get(url, accept='application/vnd.github+json'):
-    request = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': 'AntiAFK-updater'})
-    return net.urlopen(request, timeout=TIMEOUT)
+def _get(url, accept='application/json', data=None):
+    """Open a URL (POST when there's data)."""
+    headers = {'Accept': accept, 'User-Agent': f'AntiAFK/{VERSION}'}
+    return net.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=TIMEOUT)
+
+
+def _ask(path, data=None):
+    """A JSON object from the server. Raises OSError with the server's own explanation when it
+    refuses, ValueError when the reply makes no sense."""
+    try:
+        with _get(SERVER + path, data=data) as response:
+            reply = json.loads(response.read(MAX_REPLY))
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.loads(e.read(MAX_REPLY)).get('message')
+        except (OSError, ValueError, AttributeError):
+            message = None
+        raise OSError(message or f"The update server answered {e.code}.") from e
+    if not isinstance(reply, dict):
+        raise ValueError("The update server sent an unexpected reply.")
+    return reply
 
 
 def restore_bo6_profile(profiles_dir):
@@ -170,13 +194,8 @@ def restore_bo6_profile(profiles_dir):
     if os.path.exists(target):
         return False
     bundled = os.path.join(getattr(sys, '_MEIPASS', ''), 'profiles', filename)
-    if os.path.isfile(bundled):
-        with open(bundled, 'rb') as f:
-            payload = f.read()
-    else:
-        url = f'https://raw.githubusercontent.com/{REPO}/refs/tags/v{VERSION}/profiles/{filename}'
-        with _get(url, accept='application/json') as response:
-            payload = response.read(65537)
+    with open(bundled, 'rb') as f:  # it ships inside the app
+        payload = f.read()
     if len(payload) > 65536:
         raise ValueError('BO6 rules profile is too large')
     data = json.loads(payload)
@@ -199,24 +218,66 @@ def restore_bo6_profile(profiles_dir):
     return True
 
 
-def pick_update(release, current=VERSION):
-    """The update in a GitHub release (API JSON), or None if it's not newer or has no ZIP."""
-    latest, have = parse_version(release.get('tag_name')), parse_version(current)
-    if latest is None or have is None or latest <= have:
+def open_release(message, key=None):
+    """What a signed release says ({version, file, size, sha256}). Raises ValueError unless
+    it was signed with our key and is complete."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        public = Ed25519PublicKey.from_public_bytes(base64.b64decode(key or RELEASE_KEY, validate=True))
+        public.verify(base64.b64decode(message['signature'], validate=True),
+                      f"{RELEASE_PURPOSE}\n{message['payload']}".encode())
+        release = json.loads(base64.b64decode(message['payload'], validate=True))
+        if (parse_version(release['version']) is None or type(release['size']) is not int or release['size'] <= 0
+                or not re.fullmatch(r'[0-9a-f]{64}', release['sha256'])):
+            raise ValueError
+    except (InvalidSignature, KeyError, TypeError, ValueError) as e:
+        raise ValueError("The update on the server isn't signed correctly, so it was not used.") from e
+    return release
+
+
+def check_signing():
+    """Part of the release build's self-test: the signature check works in the built app, both
+    ways. Without it no update would ever be accepted again."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    signer = Ed25519PrivateKey.generate()
+    payload = base64.b64encode(json.dumps({'version': '1.0.0', 'size': 1, 'sha256': '0' * 64}).encode()).decode()
+    message = {'payload': payload, 'signature': base64.b64encode(
+        signer.sign(f'{RELEASE_PURPOSE}\n{payload}'.encode())).decode()}
+    open_release(message, base64.b64encode(signer.public_key().public_bytes_raw()).decode())
+    try:
+        open_release(message)  # signed with another key than ours
+    except ValueError:
+        return
+    raise SystemExit("The update signature check accepts anything.")
+
+
+def pick_update(message, current=VERSION):
+    """The update in the server's signed release, or None if there is none or it's not newer."""
+    if message is None or parse_version(current) is None:
         return None
-    for asset in release.get('assets', []):
-        if asset.get('name', '').lower().endswith(ASSET_SUFFIX):
-            return {'version': release['tag_name'].lstrip('v'), 'url': asset['browser_download_url'],
-                    'size': asset.get('size', 0), 'digest': asset.get('digest'),
-                    'page': release.get('html_url', RELEASES_PAGE)}
-    return None
+    release = open_release(message)
+    if parse_version(release['version']) <= parse_version(current):
+        return None
+    return {'version': release['version'].lstrip('v'), 'size': release['size'], 'sha256': release['sha256']}
 
 
 def check():
-    """The newer release as a dict (version, url, size, page), or None. Raises OSError/ValueError
-    when GitHub can't be reached."""
-    with _get(LATEST_API) as response:
-        return pick_update(json.load(response))
+    """The newer release as a dict (version, size, sha256), or None. Raises OSError/ValueError
+    when the server can't be reached or its release isn't ours."""
+    return pick_update(_ask('/v1/app/latest').get('release'))
+
+
+def download_link(update):
+    """A link to the update's ZIP; it only works for a few minutes, so it's asked for right
+    before downloading. Raises OSError/ValueError without one."""
+    reply = _ask('/v1/app/download', data=b'')
+    url = reply.get('url')
+    if not isinstance(url, str) or not url.startswith(('https://', SERVER.split('://')[0] + '://')):
+        raise ValueError("The update server sent an unexpected reply.")
+    if reply.get('version') != update['version']:
+        raise ValueError(f"Version {reply.get('version')} just came out. Click \"Check for updates\" in Settings.")
+    return url
 
 
 def can_write(folder):
@@ -250,7 +311,7 @@ def downloaded(update):
     work = download_dir(update)
     try:
         with open(os.path.join(work, READY_FILE)) as f:
-            if f.read().strip() != update['url']:
+            if f.read().strip() != update['sha256']:  # not the link: that's a new one every time
                 return None
     except OSError:
         return None
@@ -304,7 +365,7 @@ def download(update, progress=None):
             if os.path.exists(path):
                 os.remove(path)
         with open(os.path.join(work, READY_FILE), 'w') as f:  # written last: the download is complete
-            f.write(update['url'])
+            f.write(update['sha256'])
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)  # never leave half a download (~100 MB) behind
         raise
@@ -312,26 +373,22 @@ def download(update, progress=None):
 
 
 def fetch(update, zip_path, progress=None):
-    """Download the update's ZIP to zip_path and check it's the file the release lists: its
-    size, and its SHA-256 when GitHub gives one. Raises ValueError if not (the caller deletes it)."""
-    expected = update.get('size') or 0
-    digest = (update.get('digest') or '').lower()
-    sha256 = hashlib.sha256()
-    with _get(update['url'], accept='application/octet-stream') as response, open(zip_path, 'wb') as out:
-        total = expected or int(response.headers.get('Content-Length') or 0)
-        done = 0
+    """Download the update's ZIP to zip_path and check it's the file that was signed: its size
+    and SHA-256. Raises ValueError if not (the caller deletes it)."""
+    total, done, sha256 = update['size'], 0, hashlib.sha256()
+    with _get(download_link(update), accept='application/octet-stream') as response, open(zip_path, 'wb') as out:
         while chunk := response.read(256 * 1024):
             done += len(chunk)
-            if total and done > total:
+            if done > total:
                 break  # more than the release's file: wrong or damaged, stop right away
             out.write(chunk)
             sha256.update(chunk)
-            if progress and total:
+            if progress:
                 progress(min(done / total, 1.0))
-    if total and done != total:
+    if done != total:
         raise ValueError(f"The download is incomplete or damaged ({done:,} bytes instead of {total:,}). "
                          f"Try again.")
-    if digest.startswith('sha256:') and sha256.hexdigest() != digest[len('sha256:'):]:
+    if sha256.hexdigest() != update['sha256']:
         raise ValueError("The download is damaged (its checksum doesn't match the release). Try again.")
 
 

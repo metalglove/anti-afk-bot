@@ -1498,8 +1498,8 @@ class App:
             problem = updater.problem_text(problem)
             print(f"Couldn't download the update: {problem}")
             if asked:  # a download the app started by itself fails quietly: the chip retries
-                messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also "
-                                                 f"download it yourself from {updater.RELEASES_PAGE}")
+                messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nTry again "
+                                                 f"later. If it keeps happening, {updater.HELP}.")
             return
         # Install now only if the user asked, and the bot isn't running or they agreed to stop it.
         running = bot.is_started() and not getattr(self, 'update_may_stop_bot', False)
@@ -1522,8 +1522,8 @@ class App:
             self.show_update()
             problem = updater.problem_text(e)
             print(f"Couldn't update: {problem}")
-            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nYou can also download it "
-                                             f"yourself from {updater.RELEASES_PAGE}")
+            messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nTry again later. "
+                                             f"If it keeps happening, {updater.HELP}.")
             return
         print("Installing the update. The app reopens in a few seconds.")
         self.show_update()
@@ -1685,6 +1685,7 @@ def self_test():
     if not bo6_profile or not bot.load_rules(bo6_profile)['screens']:
         raise SystemExit("Black Ops 6 rules profile is missing or empty.")
     check_local_data()
+    updater.check_signing()
     import net
     if net.bundled_certificates() < 50:  # Mozilla's list has over 100: the file must be in the build
         raise SystemExit("The bundled root certificates (certifi) are missing from the build.")

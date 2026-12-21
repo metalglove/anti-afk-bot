@@ -2,66 +2,160 @@
 
 The test that runs the update script itself only runs on Windows (it needs cmd and robocopy).
 """
+import base64
 import hashlib
-import os
 import io
+import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import updater  # noqa: E402
 
 
 class RestoreProfile(unittest.TestCase):
-    def test_downloads_missing_profile_for_the_installed_version(self):
+    def test_restores_the_missing_profile_from_the_app(self):
         with tempfile.TemporaryDirectory() as temporary:
             profiles = Path(temporary) / 'profiles'
+            shipped = Path(temporary) / 'app' / 'profiles'
+            shipped.mkdir(parents=True)
             payload = b'{"screens":[{"name":"loadouts"}]}'
-            with (patch.object(updater.sys, '_MEIPASS', temporary, create=True),
-                  patch.object(updater, 'VERSION', '1.1.1'),
-                  patch.object(updater, '_get', return_value=io.BytesIO(payload)) as get):
-                self.assertFalse(profiles.exists())
+            (shipped / 'cod24-cod.exe.json').write_bytes(payload)
+            with (patch.object(updater.sys, '_MEIPASS', str(shipped.parent), create=True),
+                  patch.object(updater, '_get', side_effect=AssertionError("went online"))):
                 self.assertTrue(updater.restore_bo6_profile(profiles))
                 target = profiles / 'cod24-cod.exe.json'
                 self.assertEqual(target.read_bytes(), payload)
                 target.write_bytes(b'customized rules')
                 self.assertFalse(updater.restore_bo6_profile(profiles))
                 self.assertEqual(target.read_bytes(), b'customized rules')
-            get.assert_called_once_with(
-                f'https://raw.githubusercontent.com/{updater.REPO}/refs/tags/v1.1.1/profiles/cod24-cod.exe.json',
-                accept='application/json')
+                target.unlink()
+                (shipped / 'cod24-cod.exe.json').unlink()
+                with self.assertRaises(OSError):  # the app says so in its log and goes on
+                    updater.restore_bo6_profile(profiles)
 
 
-def release(tag, *names):
-    return {'tag_name': tag, 'html_url': 'page',
-            'assets': [{'name': n, 'browser_download_url': f'https://example.com/{n}', 'size': 1} for n in names]}
+SIGNER = Ed25519PrivateKey.generate()
+SIGNER_PUBLIC = base64.b64encode(SIGNER.public_key().public_bytes_raw()).decode()
+
+
+def release(version, signer=SIGNER, purpose=updater.RELEASE_PURPOSE, **changes):
+    """The signed release the server passes on."""
+    data = {'version': version, 'file': f'AntiAFK-v{version}-windows.zip', 'size': 1, 'sha256': 'a' * 64, **changes}
+    payload = base64.b64encode(json.dumps(data).encode()).decode()
+    return {'payload': payload, 'signature': base64.b64encode(signer.sign(f'{purpose}\n{payload}'.encode())).decode()}
 
 
 class PickUpdate(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(updater, 'RELEASE_KEY', SIGNER_PUBLIC)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_versions(self):
         self.assertEqual(updater.parse_version('v1.2'), (1, 2, 0))
         self.assertEqual(updater.parse_version('1.10.3'), (1, 10, 3))
         self.assertIsNone(updater.parse_version('dev'))
         self.assertIsNone(updater.parse_version('v1.2.0-beta'))
 
-    def test_newer_release_with_zip(self):
-        found = updater.pick_update(release('v1.2.0', 'notes.txt', 'AntiAFK-v1.2.0-windows.zip'), '1.1.9')
-        self.assertEqual(found['version'], '1.2.0')
-        self.assertTrue(found['url'].endswith('-windows.zip'))
+    def test_newer_release(self):
+        self.assertEqual(updater.pick_update(release('1.2.0'), '1.1.9'),
+                         {'version': '1.2.0', 'size': 1, 'sha256': 'a' * 64})
 
     def test_no_update(self):
-        rel = release('v1.2.0', 'AntiAFK-v1.2.0-windows.zip')
+        rel = release('1.2.0')
         self.assertIsNone(updater.pick_update(rel, '1.2.0'))
         self.assertIsNone(updater.pick_update(rel, '1.10.0'))  # compared as numbers, not text
         self.assertIsNone(updater.pick_update(rel, 'dev'))  # running from source
-        self.assertIsNone(updater.pick_update(release('v2.0.0', 'source.zip'), '1.0.0'))  # no app ZIP
+        self.assertIsNone(updater.pick_update(None, '1.0.0'))  # the server has none yet
+
+    def test_only_our_signature_counts(self):
+        good = release('2.0.0')
+        payload = json.loads(base64.b64decode(good['payload']))
+        changed = base64.b64encode(json.dumps({**payload, 'sha256': 'b' * 64}).encode()).decode()
+        for name, bad in {
+                'another key': release('2.0.0', signer=Ed25519PrivateKey.generate()),
+                'signed for something else': release('2.0.0', purpose='antiafk-session-v1'),
+                'changed afterwards': {**good, 'payload': changed},
+                'no signature': {'payload': good['payload']},
+                'nonsense': {'payload': 1, 'signature': 'x'},
+                'not a dict': 'x',
+                'odd version': release('../../x'),
+                'odd size': release('2.0.0', size=True),
+                'odd checksum': release('2.0.0', sha256='A' * 64)}.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "isn't signed correctly"):
+                updater.pick_update(bad, '1.0.0')
+
+    def test_self_test_notices_a_check_that_accepts_anything(self):
+        updater.check_signing()
+        with patch('cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PublicKey.from_public_bytes'):
+            with self.assertRaises(SystemExit):
+                updater.check_signing()
+
+
+class Server(unittest.TestCase):
+    """What the app asks the server, and what it makes of the replies."""
+    UPDATE = {'version': '2.0.0', 'size': 1, 'sha256': 'a' * 64}
+
+    def reply(self, data):
+        return patch.object(updater, '_get', return_value=io.BytesIO(json.dumps(data).encode()))
+
+    def test_check(self):
+        with (self.reply({'release': release('9.0.0'), 'contact': {}}) as get, patch.object(updater, 'RELEASE_KEY', SIGNER_PUBLIC),
+              patch.object(updater.pick_update, '__defaults__', ('1.0.0',))):
+            self.assertEqual(updater.check()['version'], '9.0.0')
+        get.assert_called_once_with('https://reverseboost.me/v1/app/latest', data=None)
+        with self.reply({'release': None}):
+            self.assertIsNone(updater.check())
+
+    def test_link(self):
+        with self.reply({'url': 'https://dl.reverseboost.me/x', 'version': '2.0.0'}) as get:
+            self.assertEqual(updater.download_link(self.UPDATE), 'https://dl.reverseboost.me/x')
+        get.assert_called_once_with('https://reverseboost.me/v1/app/download', data=b'')
+        for bad in ({'url': 'http://dl.reverseboost.me/x', 'version': '2.0.0'}, {'url': 'file:///c:/x', 'version': '2.0.0'},
+                    {'version': '2.0.0'}, []):
+            with self.subTest(bad), self.reply(bad), self.assertRaises(ValueError):
+                updater.download_link(self.UPDATE)
+        with self.reply({'url': 'https://x', 'version': '2.0.1'}), self.assertRaisesRegex(ValueError, 'just came out'):
+            updater.download_link(self.UPDATE)
+
+    def test_the_servers_explanation_is_shown(self):
+        for body, text in ((b'{"message": "Too many downloads today."}', 'Too many downloads today.'),
+                           (b'<html>', 'The update server answered 429.')):
+            error = urllib.error.HTTPError('u', 429, 'x', {}, io.BytesIO(body))
+            with patch.object(updater, '_get', side_effect=error), self.assertRaises(OSError) as raised:
+                updater.download_link(self.UPDATE)
+            self.assertEqual(updater.problem_text(raised.exception), text)
+
+    def test_nothing_points_to_github(self):
+        folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for name in ('updater.py', 'app.py', 'net.py', 'anti_afk.py', 'stats_client.py'):
+            with open(os.path.join(folder, name), encoding='utf-8') as f:
+                self.assertNotIn('github', f.read().lower(), name)
+
+
+def use_file_links(test):
+    """Instead of asking the server, download the file make_zip() put in update['url']."""
+    p = patch.object(updater, 'download_link', lambda update: update['url'])
+    p.start()
+    test.addCleanup(p.stop)
+
+
+def file_update(path, version='2.0.0'):
+    with open(path, 'rb') as f:
+        sha256 = hashlib.sha256(f.read()).hexdigest()
+    return {'version': version, 'url': Path(path).as_uri(), 'size': os.path.getsize(path), 'sha256': sha256}
 
 
 def make_zip(folder, version='2.0.0'):
@@ -71,11 +165,13 @@ def make_zip(folder, version='2.0.0'):
         z.writestr('AntiAFK/AntiAFK.exe', 'new exe')
         z.writestr('AntiAFK/_internal/lib.dll', 'lib')
         z.writestr('AntiAFK/settings.json', '{}')
-    return {'version': version, 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
-            'size': os.path.getsize(zip_path)}
+    return file_update(zip_path, version)
 
 
 class Install(unittest.TestCase):
+    def setUp(self):
+        use_file_links(self)
+
     def test_unpacks_and_starts_script(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, 'tempdir', tmp):
             update = make_zip(tmp)
@@ -100,6 +196,7 @@ class Download(unittest.TestCase):
     """download() stages an update in the temp folder without starting anything."""
 
     def setUp(self):
+        use_file_links(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.app = os.path.join(self.tmp.name, 'app')
@@ -124,6 +221,8 @@ class Download(unittest.TestCase):
         self.assertEqual(os.listdir(self.app), [])  # the app folder is only changed by the swap script
         with patch.object(updater, '_get', side_effect=AssertionError("downloaded twice")):
             self.assertEqual(updater.download(update), work)  # e.g. after the app restarted
+            self.assertEqual(updater.download({**update, 'url': 'https://another.link'}), work)  # links change
+        self.assertIsNone(updater.downloaded({**update, 'sha256': '0' * 64}))  # another file
 
     def test_a_download_that_stopped_halfway_starts_over(self):
         update = make_zip(self.tmp.name)
@@ -149,8 +248,7 @@ class Download(unittest.TestCase):
         zip_path = os.path.join(self.tmp.name, 'broken.zip')
         with open(zip_path, 'w') as f:
             f.write('not a zip')
-        update = {'version': '2.0.0', 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
-                  'size': os.path.getsize(zip_path)}
+        update = file_update(zip_path)
         with self.assertRaises(zipfile.BadZipFile):
             updater.download(update)
         self.assertIsNone(updater.downloaded(update))
@@ -281,6 +379,7 @@ class DownloadChecks(unittest.TestCase):
     """download() checks the file against the release and never leaves half a download behind."""
 
     def setUp(self):
+        use_file_links(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.app = os.path.join(self.tmp.name, 'app')
@@ -306,31 +405,11 @@ class DownloadChecks(unittest.TestCase):
                 self.assert_nothing_left(update)
         self.assertTrue(updater.download(update))  # the right size is fine
 
-    def test_without_a_listed_size_the_server_length_is_checked(self):
+    def test_checksum_must_match_the_release(self):
         update = make_zip(self.tmp.name)
-
-        class Response(io.BytesIO):
-            headers = {'Content-Length': str(update['size'] + 10)}
-        with open(update['url'][len('file:///'):], 'rb') as f, \
-                patch.object(updater, '_get', return_value=Response(f.read())):
-            with self.assertRaises(ValueError):
-                updater.download({**update, 'size': 0})
-        self.assert_nothing_left(update)
-
-    def test_checksum_is_checked_when_the_release_has_one(self):
-        update = make_zip(self.tmp.name)
-        with open(update['url'][len('file:///'):], 'rb') as f:
-            good = 'sha256:' + hashlib.sha256(f.read()).hexdigest()
         with self.assertRaisesRegex(ValueError, 'checksum'):
-            updater.download({**update, 'digest': 'sha256:' + '0' * 64})
+            updater.download({**update, 'sha256': '0' * 64})
         self.assert_nothing_left(update)
-        self.assertTrue(updater.download({**update, 'digest': good.upper().replace('SHA256', 'sha256')}))
-
-    def test_release_size_and_checksum_are_picked_up(self):
-        rel = release('v1.2.0', 'AntiAFK-v1.2.0-windows.zip')
-        rel['assets'][0].update(size=1234, digest='sha256:abc')
-        found = updater.pick_update(rel, '1.1.0')
-        self.assertEqual((found['size'], found['digest']), (1234, 'sha256:abc'))
 
     def test_connection_lost_midway_deletes_the_partial_download(self):
         update = make_zip(self.tmp.name)
@@ -351,8 +430,7 @@ class DownloadChecks(unittest.TestCase):
         zip_path = os.path.join(self.tmp.name, 'other.zip')
         with zipfile.ZipFile(zip_path, 'w') as z:
             z.writestr('readme.txt', 'no exe here')
-        update = {'version': '2.0.0', 'url': 'file:///' + zip_path.replace(os.sep, '/').lstrip('/'),
-                  'size': os.path.getsize(zip_path)}
+        update = file_update(zip_path)
         with self.assertRaisesRegex(ValueError, 'AntiAFK.exe'):
             updater.download(update)
         self.assert_nothing_left(update)
