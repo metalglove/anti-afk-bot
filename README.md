@@ -47,8 +47,7 @@ your computer.
 On the public leaderboard you show up under a random name. The names on the scoreboard,
 yours included, are sent to the leaderboard server, where only its maintainer can see them.
 
-Sharing is on by default. Turn it off in **Settings → Share with the leaderboard**. It
-stays off when you update the app or unzip a new copy. To have your data deleted, ask the
+Sharing is part of using the app and can't be turned off. To have your data deleted, ask the
 maintainer.
 
 ## Updates

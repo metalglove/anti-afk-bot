@@ -97,54 +97,41 @@ class AtomicSave(TempFolder):
 
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
-class SharingChoice(TempFolder):
-    def sharing(self):
-        return app.load_sharing(app.read_settings_file())
+class OptOut(TempFolder):
+    """Older versions could turn sharing off."""
 
-    def test_sharing_off_survives_a_broken_settings_file(self):
-        self.assertTrue(app.save_sharing('share_stats', False))  # the user turns it off
-        app.write_settings({'game': '', 'share_stats': False})
-        self.write_raw('{"game": "", "share_st')
-        self.assertFalse(self.sharing()['share_stats'])
+    def states(self):
+        with local_db.transaction(write=False) as conn:
+            return [r[0] for r in conn.execute('SELECT share_state FROM matches ORDER BY started_at')]
 
-    def test_sharing_off_survives_a_new_app_folder(self):
-        app.save_sharing('share_stats', False)
-        app.save_sharing('share_notice_shown', True)
-        self.assertFalse(os.path.exists(self.settings))  # unzipped fresh: no settings.json
-        self.assertEqual(self.sharing(), {'share_stats': False, 'share_notice_shown': True})
-        self.assertFalse(app.share_notice_due(self.sharing(), sharing_on=False))
+    def play(self, started_at):
+        return local_db.add_match('cod.exe', float(started_at), 600, 'victory')
 
-    def test_the_database_wins_over_settings_json(self):
-        app.save_sharing('share_stats', False)
-        app.write_settings({'share_stats': True, 'share_notice_shown': True})
-        self.assertFalse(self.sharing()['share_stats'])
+    def test_earlier_matches_stay_private_and_new_ones_do_not(self):
+        for where in ('database', 'settings.json'):
+            with self.subTest(where):
+                if where == 'database':
+                    local_db.set_meta('share_stats', 0)
+                self.play(1)
+                local_db.queue_match(self.play(2), 'https://x')
+                self.assertTrue(app.end_opt_out({} if where == 'database' else {'share_stats': False}))
+                self.assertEqual(set(self.states()), {'skipped'})
+                self.play(3)
+                self.assertTrue(app.end_opt_out({'share_stats': False}))  # only once
+                self.assertEqual(self.states()[-1], 'local')
+                with local_db.transaction() as conn:
+                    conn.execute('DELETE FROM matches')
+                    conn.execute('DELETE FROM meta')
 
-    def test_a_choice_in_settings_json_is_moved_into_the_database_once(self):
-        app.write_settings({'game': '', 'share_stats': False, 'share_notice_shown': True})
-        put = MagicMock(side_effect=local_db.set_meta)
-        self.assertEqual(app.load_sharing(app.read_settings_file(), put=put),
-                         {'share_stats': False, 'share_notice_shown': True})
-        self.assertEqual(sorted(put.call_args_list), sorted([(('share_notice_shown', 1),),
-                                                             (('share_stats', 0),)]))
-        self.assertEqual(local_db.get_meta('share_stats'), 0)
-        self.assertEqual(local_db.get_meta('share_notice_shown'), 1)
-        put.reset_mock()
-        self.assertEqual(app.load_sharing(app.read_settings_file(), put=put)['share_stats'], False)
-        put.assert_not_called()  # already there
-        os.remove(self.settings)
-        self.assertFalse(self.sharing()['share_stats'])
+    def test_who_shared_already_keeps_the_queue(self):
+        local_db.queue_match(self.play(1), 'https://x')
+        self.assertTrue(app.end_opt_out({}))
+        self.assertEqual(self.states(), ['queued'])
 
-    def test_no_choice_anywhere_uses_the_defaults_and_stores_nothing(self):
-        self.assertEqual(self.sharing(), {'share_stats': True, 'share_notice_shown': False})
-        self.assertIsNone(local_db.get_meta('share_stats'))
-        self.assertIsNone(local_db.get_meta('share_notice_shown'))
-
-    def test_an_unreadable_database_falls_back_to_settings_json(self):
-        broken = MagicMock(side_effect=local_db.sqlite3.OperationalError("disk I/O error"))
-        with patch('sys.stdout'):
-            self.assertEqual(app.load_sharing({'share_stats': False}, get=broken, put=broken),
-                             {'share_stats': False, 'share_notice_shown': False})
-            self.assertFalse(app.save_sharing('share_stats', True, put=broken))
+    def test_a_broken_database_does_not_start_sharing(self):
+        with patch.object(local_db, 'get_meta', side_effect=local_db.sqlite3.OperationalError("disk I/O error")), \
+                patch('sys.stdout'):
+            self.assertFalse(app.end_opt_out({}))
 
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
@@ -152,7 +139,8 @@ class Notice(unittest.TestCase):
     def test_notice_mentions_the_heartbeat(self):
         text = app.SHARE_NOTICE
         for words in ('heartbeat', 'every 30 seconds', 'what the bot is doing', 'the game',
-                      'when the current match and session started', 'matches this session', 'app version'):
+                      'when the current match and session started', 'matches this session', 'app version',
+                      'ID of this PC'):
             self.assertIn(words, text)
 
     def test_notice_says_scoreboard_names_including_yours_reach_the_server(self):
@@ -163,8 +151,9 @@ class Notice(unittest.TestCase):
         for claim in ('not your in-game name', 'never your gamertag'):
             self.assertNotIn(claim, text)
 
-    def test_notice_keeps_how_to_turn_it_off(self):
-        self.assertIn("turn this off any time in Settings → Share with the leaderboard", app.SHARE_NOTICE)
+    def test_notice_says_it_is_always_on(self):
+        self.assertIn("always on", app.SHARE_NOTICE)
+        self.assertNotIn("turn", app.SHARE_NOTICE.replace("turned back", ""))
 
 
 class FakeLoop:
@@ -213,12 +202,6 @@ class StartupOrder(unittest.TestCase):
             self.loop.run()
         self.assertEqual(self.events, [])
 
-    def test_sharing_turned_off_before_the_notice_skips_it(self):
-        self.start_sharing()
-        self.due = False
-        self.loop.run()
-        self.assertEqual(self.events, ['stats_client started'])
-
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
 class AppNotice(TempFolder):
@@ -227,47 +210,35 @@ class AppNotice(TempFolder):
     def setUp(self):
         super().setUp()
         self.app = app.App.__new__(app.App)
-        self.app.share_notice_shown = False
         self.app.sharing_started = False
-        self.app.save_settings = MagicMock()
         self.events = []
         self.dialogs = MagicMock()
         self.dialogs.showinfo.side_effect = lambda *a: self.events.append(
-            ('dialog', self.app.share_notice_shown, local_db.get_meta('share_notice_shown')))
+            ('dialog', local_db.get_meta(app.NOTICE_SHOWN)))
         for p in (patch.object(app, 'messagebox', self.dialogs),
                   patch.object(app.stats_client, 'start', lambda: self.events.append('start'))):
             p.start()
             self.addCleanup(p.stop)
 
     def test_notice_counts_as_shown_only_once_closed(self):
+        self.assertTrue(app.share_notice_due())
         self.app.show_share_notice()
-        self.assertEqual(self.events, [('dialog', False, None)])  # not marked while it's open
-        self.assertTrue(self.app.share_notice_shown)
-        self.assertEqual(local_db.get_meta('share_notice_shown'), 1)
-        self.app.save_settings.assert_called_once()
+        self.assertEqual(self.events, [('dialog', None)])  # not marked while it's open
+        self.assertFalse(app.share_notice_due())
 
-    def test_full_startup_with_the_notice_due(self):
+    def test_everyone_sees_it_once_also_who_saw_the_old_one(self):
+        local_db.set_meta('share_notice_shown', 1)  # by a version where sharing could be turned off
         loop = FakeLoop()
-        app.start_sharing(lambda: app.share_notice_due({'share_notice_shown': self.app.share_notice_shown}, True),
-                          self.app.show_share_notice, self.app.start_sharing_client, loop.after)
-        self.assertEqual(self.events, [])
+        app.start_sharing(app.share_notice_due, self.app.show_share_notice, self.app.start_sharing_client, loop.after)
+        self.assertEqual(self.events, [])  # nothing is sent before it's closed
         loop.run()
-        self.assertEqual(self.events, [('dialog', False, None), 'start'])
+        self.assertEqual(self.events, [('dialog', None), 'start'])
         self.app.start_sharing_client()  # only ever once
         self.assertEqual(self.events.count('start'), 1)
 
-    def test_who_saw_the_old_notice_sees_it_once_more(self):
-        local_db.set_meta('share_notice_shown', 1)  # by a version that didn't send the PC's ID
-        self.app.share_notice_shown = True
-        self.assertFalse(app.pc_notice_due(sharing_on=False))
-        loop = FakeLoop()
-        due = lambda: app.pc_notice_due(sharing_on=True)  # noqa: E731
-        app.start_sharing(due, self.app.show_share_notice, self.app.start_sharing_client, loop.after)
-        self.assertEqual(self.events, [])  # nothing is sent before it's closed
-        loop.run()
-        self.assertEqual(self.events, [('dialog', True, 1), 'start'])
-        self.assertFalse(due())
-        self.assertIn('ID of this PC', self.dialogs.showinfo.call_args.args[1])
+    def test_there_is_no_way_to_turn_it_off(self):
+        self.assertFalse(hasattr(app.App, 'share_toggled'))
+        self.assertNotIn('share_stats', app.DEFAULTS)
 
 
 if __name__ == '__main__':

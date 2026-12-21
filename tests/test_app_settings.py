@@ -28,20 +28,11 @@ class Sharing(unittest.TestCase):
             with patch.object(app, 'SETTINGS_FILE', path):
                 return app.load_settings()
 
-    def test_sharing_is_on_by_default(self):
-        self.assertTrue(app.DEFAULTS['share_stats'])
-        self.assertTrue(self.settings_from(None)['share_stats'])
-        # Settings saved by an older version have no sharing key: they get the new default too.
-        self.assertTrue(self.settings_from({'game': '', 'delay': 5, 'read_interval': 3.0})['share_stats'])
-        self.assertFalse(self.settings_from({'share_stats': False})['share_stats'])
+    def test_settings_without_a_file(self):
+        self.assertEqual(self.settings_from(None), app.DEFAULTS)
 
-    def test_notice_shows_once_while_sharing_is_on(self):
-        self.assertTrue(app.share_notice_due(self.settings_from(None), sharing_on=True))
-        self.assertFalse(app.share_notice_due(self.settings_from({'share_notice_shown': True}), sharing_on=True))
-        self.assertFalse(app.share_notice_due(self.settings_from(None), sharing_on=False))
-
-    def test_notice_says_what_is_shared_and_how_to_turn_it_off(self):
-        for words in ('random name', 'scoreboard', 'Settings', 'turn this off'):
+    def test_notice_says_what_is_shared(self):
+        for words in ('random name', 'scoreboard'):
             self.assertIn(words, app.SHARE_NOTICE)
 
     def test_delete_my_data_is_gone(self):

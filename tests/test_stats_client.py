@@ -597,7 +597,7 @@ class WaitEstimate(TempFiles):
 
     @unittest.skipIf(app is None, "needs the app's dependencies")
     def test_settings_line(self):
-        settings = types.SimpleNamespace(share_stats=types.SimpleNamespace(get=lambda: True))
+        settings = types.SimpleNamespace()
         with patch.dict(stats_client.status, {'state': 'ready', 'message': '', 'display_name': 'Idle-Otter-1234',
                                               'queued': 1840}):
             self.assertEqual(app.App.share_status_text(settings),

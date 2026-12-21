@@ -1,6 +1,6 @@
 """Shares finished matches and who played in them with the leaderboard server.
 
-On by default; the user can turn off "Share with the leaderboard" in Settings. While it is on:
+Always on in the app; it starts once the notice of what is shared was shown:
 - The app gets an anonymous identity once: the server hands out a puzzle that takes
   up to a minute of CPU to solve, and returns an id, a secret and a random name.
   They're kept in afk.db (local_db.py), per server.
@@ -34,6 +34,7 @@ import hmac
 import json
 import math
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -43,9 +44,10 @@ import local_db
 import net
 import pc_id
 
-# The public server; ANTIAFK_STATS_URL overrides it (local testing), and an empty value turns sharing off.
+# The public server. From source ANTIAFK_STATS_URL overrides it (local testing); empty turns sharing off.
 DEFAULT_SERVER_URL = 'https://reverseboost.me'
-SERVER_URL = os.environ.get('ANTIAFK_STATS_URL', DEFAULT_SERVER_URL).rstrip('/')
+SERVER_URL = (DEFAULT_SERVER_URL if getattr(sys, 'frozen', False)
+              else os.environ.get('ANTIAFK_STATS_URL', DEFAULT_SERVER_URL)).rstrip('/')
 
 SHARED_RESULTS = ('victory', 'defeat', 'tie', 'over')
 MIN_DURATION = 120          # the server rejects shorter matches

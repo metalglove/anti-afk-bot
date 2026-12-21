@@ -330,6 +330,13 @@ def queue_unshared(server, results, min_duration):
                             (server, *results, int(min_duration))).rowcount
 
 
+def keep_private():
+    """Never share the matches and sessions recorded until now that no server has yet."""
+    with transaction() as conn:
+        for table in ('matches', 'sessions'):
+            conn.execute(f"UPDATE {table} SET share_state = 'skipped' WHERE share_state IN ('local', 'queued')")
+
+
 def shared_matches(server, game=None):
     """Matches `server` has as lobbies, oldest first."""
     with transaction(write=False) as conn:
