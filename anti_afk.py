@@ -178,7 +178,7 @@ class GameWindow:
         """Note the size of the game window in front. Returns 'ok', 'wait' (too small to
         start, may still change) or 'refuse'."""
         if size is None:
-            return 'ok' if self.accepted else 'wait'
+            return 'ok'  # never keep anyone from playing because the size can't be read
         if self._seen != (hwnd, size):
             self._seen, self._since = (hwnd, size), now
         lasted = now - self._since

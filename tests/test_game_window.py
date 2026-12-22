@@ -112,6 +112,10 @@ class WatchFocusTests(unittest.TestCase):
         self.assertEqual(self.run_watch((1280, 720), 100), 25)
         self.assertTrue(self.focused_ever)
 
+    def test_an_unknown_size_never_blocks(self):
+        self.assertEqual(self.run_watch(None, 100), 25)
+        self.assertTrue(self.focused_ever)
+
     def test_a_test_run_works_at_any_size(self):
         self.assertEqual(self.run_watch((800, 600), 100, dry_run=True), 25)
         self.assertTrue(self.focused_ever)
