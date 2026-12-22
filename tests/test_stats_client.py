@@ -7,7 +7,7 @@ import tempfile
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import local_db  # noqa: E402
@@ -594,6 +594,15 @@ class WaitEstimate(TempFiles):
         self.assertEqual(stats_client.wait_estimate(600), 'about 30 hours (the leaderboard takes 480 a day)')
         stats_client._hold('lobbies', 5 * 3600)  # the server said the daily limit is reached
         self.assertEqual(stats_client.wait_estimate(300), 'about 5 hours (the leaderboard takes 480 a day)')
+
+    @unittest.skipIf(app is None, "needs the app's dependencies")
+    def test_the_name_is_on_the_dashboard(self):
+        window = types.SimpleNamespace(name_label=MagicMock())
+        window.name_label.cget.return_value = ''
+        for name, text in ((None, "Getting your name…"), ('Idle-Otter-1234', 'Idle-Otter-1234')):
+            with patch.dict(stats_client.status, {'display_name': name}):
+                app.App.show_name(window)
+            self.assertEqual(window.name_label.configure.call_args.kwargs['text'], text)
 
     @unittest.skipIf(app is None, "needs the app's dependencies")
     def test_settings_line(self):

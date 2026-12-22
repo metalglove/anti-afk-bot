@@ -52,10 +52,10 @@ maintainer.
 
 ## Updates
 
-When a new version is out, the app downloads it from reverseboost.me in the background when it starts (a blue
-button at the top shows the progress). Once it's downloaded, the button says **Restart to
-update to ...**: click it and the app updates and restarts itself. It never restarts on its
-own, and asks first if the bot is running. Your settings and history are kept.
+When a new version is out, the app downloads it from reverseboost.me when it starts (the
+button at the top shows the progress), installs it and restarts by itself. You can't start the
+bot until that's done. If the bot is already running, the update waits until it stops. Your
+settings and history are kept.
 
 ## Something went wrong?
 

@@ -224,6 +224,13 @@ class Download(unittest.TestCase):
             self.assertEqual(updater.download({**update, 'url': 'https://another.link'}), work)  # links change
         self.assertIsNone(updater.downloaded({**update, 'sha256': '0' * 64}))  # another file
 
+    def test_tried_is_remembered_with_the_download(self):
+        update = make_zip(self.tmp.name)
+        work = updater.download(update)
+        self.assertFalse(updater.tried(work))
+        updater.mark_tried(work)
+        self.assertTrue(updater.tried(updater.download(update)))  # the same download, after a restart
+
     def test_a_download_that_stopped_halfway_starts_over(self):
         update = make_zip(self.tmp.name)
         work = updater.download_dir(update)
@@ -271,34 +278,48 @@ class Flow(unittest.TestCase):
         self.assertTrue(flow.found(dict(self.UPDATE)))
         return flow
 
-    def test_found_update_downloads_by_itself_then_waits_for_a_click(self):
+    def test_found_update_downloads_and_installs_by_itself(self):
         flow = self.found()
         self.assertEqual(flow.chip_text(), "⬆ Update to 1.3.2")
+        self.assertFalse(flow.blocks_start())
         self.assertTrue(flow.should_download())
         self.assertTrue(flow.start_download())
+        self.assertTrue(flow.blocks_start())  # from now on the bot has to wait for it
         self.assertEqual(flow.chip_text(), "Downloading 1.3.2…")
         flow.progress(0.4)
         self.assertEqual(flow.chip_text(), "Downloading 1.3.2… 40%")
-        self.assertFalse(flow.download_done('work', bot_running=False))  # never restarts unasked
-        self.assertEqual(flow.state, updater.READY)
-        self.assertEqual(flow.chip_text(), "⬆ Restart to update to 1.3.2")
-        self.assertFalse(flow.needs_confirmation(bot_running=False))
-        self.assertEqual(flow.request_install(), 'install')
+        self.assertTrue(flow.download_done('work', bot_running=False))
         self.assertEqual(flow.chip_text(), "Updating to 1.3.2…")
+        self.assertTrue(flow.blocks_start())
         self.assertFalse(flow.can_update())
+        self.assertFalse(flow.bot_stopped())  # not twice
 
-    def test_running_bot_is_never_restarted_unasked(self):
+    def test_a_running_bot_goes_on_and_the_update_waits(self):
         flow = self.found()
         flow.start_download()
         self.assertFalse(flow.download_done('work', bot_running=True))
         self.assertEqual(flow.state, updater.READY)
         self.assertTrue(flow.needs_confirmation(bot_running=True))  # clicking asks first
+        self.assertTrue(flow.blocks_start())  # no new session before it
+        self.assertTrue(flow.bot_stopped())   # now it installs
+        self.assertFalse(flow.bot_stopped())  # once
+        self.assertEqual(flow.state, updater.INSTALLING)
+
+    def test_never_a_restart_loop(self):
+        flow = self.found()
+        flow.start_download()
+        self.assertFalse(flow.download_done('work', bot_running=False, tried=True))  # the swap failed last time
+        self.assertFalse(flow.bot_stopped())
+        self.assertFalse(flow.blocks_start())  # the old version can be used
+        self.assertEqual(flow.chip_text(), "⬆ Restart to update to 1.3.2")
+        self.assertEqual(flow.request_install(), 'install')  # a click tries again
 
     def test_source_runs_never_download_by_themselves(self):
         flow = self.found(auto=False)
         self.assertFalse(flow.should_download())
         self.assertEqual(flow.chip_text(), "⬆ Update to 1.3.2")
         self.assertEqual(flow.request_install(), 'download')  # only after a click
+        self.assertFalse(flow.blocks_start())
 
     def test_one_download_at_a_time_and_never_twice(self):
         flow = self.found()
@@ -317,6 +338,7 @@ class Flow(unittest.TestCase):
         flow.start_download()
         flow.progress(0.7)
         self.assertFalse(flow.download_failed())  # the app started it: no error dialog
+        self.assertFalse(flow.blocks_start())  # offline or a broken server: the bot still works
         self.assertEqual(flow.chip_text(), "⬆ Update to 1.3.2")
         self.assertEqual(flow.request_install(), 'download')  # a click retries...
         self.assertTrue(flow.start_download())
@@ -343,16 +365,17 @@ class Flow(unittest.TestCase):
         flow = self.found()
         flow.start_download()
         flow.download_done('work', bot_running=False)
-        flow.request_install()
+        self.assertEqual(flow.state, updater.INSTALLING)
         flow.install_failed()
         self.assertEqual(flow.state, updater.READY)
+        self.assertFalse(flow.bot_stopped())  # not again on its own
+        self.assertFalse(flow.blocks_start())
         self.assertTrue(flow.can_update())
 
     def test_failed_install_without_the_download_downloads_again(self):
         flow = self.found()
         flow.start_download()
         flow.download_done('work', bot_running=False)
-        flow.request_install()
         flow.install_failed(download_kept=False)  # e.g. the temp folder was cleaned
         self.assertEqual((flow.state, flow.work), (updater.AVAILABLE, None))
         self.assertEqual(flow.chip_text(), "⬆ Update to 1.3.2")
@@ -361,7 +384,7 @@ class Flow(unittest.TestCase):
     def test_newer_version_replaces_a_finished_download(self):
         flow = self.found()
         flow.start_download()
-        flow.download_done('work', bot_running=False)
+        flow.download_done('work', bot_running=True)
         self.assertTrue(flow.found({**self.UPDATE, 'version': '1.4.0'}))
         self.assertEqual((flow.state, flow.work), (updater.AVAILABLE, None))
         self.assertTrue(flow.should_download())

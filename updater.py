@@ -43,6 +43,7 @@ KEEP_FILES = ('settings.json', 'matches.csv')  # the user's own files, never rep
 TIMEOUT = 15
 DOWNLOAD_PREFIX = 'antiafk-update-'  # + version: the download's folder in the temp folder
 READY_FILE = 'ready.txt'             # written once a download is complete and unpacked
+TRIED_FILE = 'tried.txt'             # written before the app installs it on its own
 
 # Run by cmd with: pid, new files folder, app folder, temp folder, exe name.
 # Arguments (not text in the script) so folder names with accents work.
@@ -318,6 +319,18 @@ def downloaded(update):
     return work if find_app_folder(os.path.join(work, 'new')) else None
 
 
+def tried(work):
+    """True if the app already installed this download on its own once. It worked then if the
+    folder is gone; if it's still here, the swap failed and the old version was started again.
+    Trying again by itself could go on forever, so from then on it waits for a click."""
+    return os.path.exists(os.path.join(work, TRIED_FILE))
+
+
+def mark_tried(work):
+    with open(os.path.join(work, TRIED_FILE), 'w'):
+        pass
+
+
 def remove_old_downloads(keep=None):
     """Delete other versions' download folders (a version that was skipped, a download that
     stopped halfway). Everything in them was copied already or is no longer wanted."""
@@ -432,14 +445,16 @@ def script_command(script, *args):
 NONE = 'none'                # no newer version known
 AVAILABLE = 'available'      # a newer version, not downloaded (yet, or the download failed)
 DOWNLOADING = 'downloading'
-READY = 'ready'              # downloaded: waiting for a click on "Restart to update"
+READY = 'ready'              # downloaded: waiting for the bot to stop, or for a click
 INSTALLING = 'installing'    # the swap script started; the app closes
 
 
 class UpdateFlow:
     """What the update chip shows and when to download or install, without any window code
-    (so it can be tested). A found update downloads by itself in the app (never when running
-    from source); it's only installed after a click, and never while the bot runs unasked.
+    (so it can be tested). In the app (never when running from source) a found update downloads
+    and installs by itself, and the bot can't be started before that's done. A bot that runs
+    already goes on; the update installs when it stops. A click is only needed after the
+    download or the swap failed, or to update without waiting for the bot to stop.
 
     none -> available -> downloading -> ready -> installing
                   ^-- download failed --'
@@ -452,6 +467,7 @@ class UpdateFlow:
         self.fraction = None            # how far the download is, 0..1, if known
         self.work = None                # the finished download's folder
         self.install_when_ready = False  # the user asked to update before the download finished
+        self.tried = False              # this download was installed on its own before, and failed
 
     def found(self, update):
         """check() returned this (None: nothing newer). Returns True if it's news."""
@@ -459,7 +475,7 @@ class UpdateFlow:
                 or (self.update and self.update['version'] == update['version'])):
             return False  # nothing new, or busy with a download: one at a time
         self.update, self.state, self.fraction, self.work = update, AVAILABLE, None, None
-        self.install_when_ready = False
+        self.install_when_ready = self.tried = False
         return True
 
     def should_download(self):
@@ -478,17 +494,30 @@ class UpdateFlow:
         if self.state == DOWNLOADING:
             self.fraction = fraction
 
-    def download_done(self, work, bot_running):
-        """The download finished into `work`. Returns True if the app should install now: only
-        when the user already asked to update and the bot isn't running."""
+    def download_done(self, work, bot_running, tried=False):
+        """The download finished into `work`. Returns True if the app should install now: never
+        while the bot runs, and not on its own if that was tried() before."""
         if self.state != DOWNLOADING:
             return False
-        self.work, self.fraction = work, None
-        if self.install_when_ready and not bot_running:
+        self.work, self.fraction, self.tried = work, None, tried
+        if (self.install_when_ready or (self.auto_download and not tried)) and not bot_running:
             self.state = INSTALLING
             return True
         self.state, self.install_when_ready = READY, False
         return False
+
+    def bot_stopped(self):
+        """The bot isn't running (asked again and again). Returns True, once, if an update waited
+        for that: install it now."""
+        if self.state == READY and self.auto_download and not self.tried:
+            self.state = INSTALLING
+            return True
+        return False
+
+    def blocks_start(self):
+        """True while the bot can't be started, because an update is about to be installed."""
+        return self.auto_download and (self.state in (DOWNLOADING, INSTALLING)
+                                       or (self.state == READY and not self.tried))
 
     def download_failed(self):
         """Back to "Update to ..." so a click retries. Returns True if the user had asked to
@@ -526,6 +555,7 @@ class UpdateFlow:
             if not download_kept:
                 self.work = None
             self.state = READY if self.work else AVAILABLE
+            self.tried = True  # not again on its own
         self.install_when_ready = False
 
     def chip_text(self):

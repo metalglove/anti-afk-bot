@@ -177,12 +177,15 @@ class UpdateChip(unittest.TestCase):
         self.download = MagicMock(return_value='work')
         self.apply = MagicMock()
         self.stop = MagicMock()
+        self.tried = False
         self.dialogs = MagicMock()
         for p in (patch.object(app.threading, 'Thread', InlineThread),
                   patch.object(app.bot, 'is_started', lambda: self.running),
                   patch.object(app.bot, 'stop', self.stop),
                   patch.object(app.updater, 'download', self.download),
                   patch.object(app.updater, 'apply', self.apply),
+                  patch.object(app.updater, 'tried', lambda work: self.tried),
+                  patch.object(app.updater, 'mark_tried'),
                   patch.object(app, 'messagebox', self.dialogs)):
             p.start()
             self.addCleanup(p.stop)
@@ -190,17 +193,28 @@ class UpdateChip(unittest.TestCase):
     def chip(self):
         return self.app.update_chip.configure.call_args.kwargs['text'].strip()
 
-    def test_startup_check_downloads_and_waits_for_a_click(self):
+    def test_startup_check_downloads_and_installs(self):
         self.app.update_checked(dict(self.UPDATE), None, manual=False)
         self.download.assert_called_once()
-        self.assertEqual(self.chip(), "⬆ Restart to update to 1.3.2")
-        self.apply.assert_not_called()
-        self.app.on_close.assert_not_called()
-        self.assertEqual(self.dialogs.mock_calls, [])  # no questions
-        self.app.offer_update()  # the click
-        self.assertFalse(self.dialogs.askyesno.called)  # the bot isn't running: no question
         self.apply.assert_called_once_with('work')
+        app.updater.mark_tried.assert_called_once_with('work')
         self.app.on_close.assert_called_once()
+        self.assertEqual(self.dialogs.mock_calls, [])  # no questions
+
+    def test_after_a_failed_swap_it_waits_for_a_click(self):
+        self.tried = True
+        self.app.update_checked(dict(self.UPDATE), None, manual=False)
+        self.apply.assert_not_called()
+        self.assertEqual(self.chip(), "⬆ Restart to update to 1.3.2")
+        self.app.offer_update()
+        self.apply.assert_called_once_with('work')
+
+    def test_the_bot_cannot_start_before_the_update(self):
+        self.app.updates.found(dict(self.UPDATE))
+        self.app.updates.start_download()
+        self.app.save_settings = MagicMock()
+        self.app.start()
+        self.app.save_settings.assert_not_called()
 
     def test_running_bot_is_asked_about_and_stopped_first(self):
         self.running = True
@@ -273,6 +287,7 @@ class UpdateChip(unittest.TestCase):
         self.apply.assert_called_once_with('work')
 
     def test_unexpected_install_error_ends_retryable(self):
+        self.tried = True  # so it's a click that installs
         self.apply.side_effect = RuntimeError("boom")
         self.app.update_checked(dict(self.UPDATE), None, manual=False)
         with patch.object(app.updater, 'downloaded', return_value='work'):

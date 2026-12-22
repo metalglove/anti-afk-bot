@@ -585,10 +585,10 @@ class App:
         self.hotkeys = bot.Listener(on_press=bot.on_hotkey)
         self.hotkeys.start()
         self.refresh_screens()
-        # A newer release: downloads by itself in the app, installs after a click.
+        # A newer release downloads and installs by itself; the bot can't start before that.
         self.updates = updater.UpdateFlow(auto_download=updater.is_app_build())
         if updater.is_app_build():
-            self.root.after(2000, self.check_for_update)
+            self.root.after(100, self.check_for_update)
         if stats_client.available():
             stats_client.start()
         self.poll()
@@ -670,6 +670,22 @@ class App:
         self.test_btn.grid(row=0, column=2, sticky='we', padx=4)
         ctk.CTkLabel(status, text="Hotkeys in game:  F8 pause / resume   ·   F9 stop", text_color=MUTED,
                      font=ctk.CTkFont(FONT, 11)).grid(row=4, column=0, columnspan=3, pady=(0, 12))
+
+        # Who you are on the leaderboard.
+        self.name_label = None
+        if stats_client.available():
+            who = ctk.CTkFrame(status, fg_color=BG, corner_radius=10)
+            who.grid(row=5, column=0, columnspan=3, sticky='we', padx=18, pady=(0, 16))
+            who.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(who, text="Your leaderboard name", text_color=MUTED,
+                         font=ctk.CTkFont(FONT, 12)).grid(row=0, column=0, padx=(14, 10), pady=10)
+            self.name_label = ctk.CTkLabel(who, text="", text_color=TEXT, anchor='w',
+                                           font=ctk.CTkFont(FONT, 17, 'bold'))
+            self.name_label.grid(row=0, column=1, sticky='w')
+            ctk.CTkButton(who, text="Open leaderboard", width=130, height=28, corner_radius=8,
+                          fg_color=NEUTRAL, hover_color=NEUTRAL_HOVER,
+                          command=lambda: webbrowser.open(stats_client.leaderboard_url())).grid(
+                row=0, column=2, padx=10)
 
         # Session stats.
         stats = card(tab)
@@ -1093,9 +1109,9 @@ class App:
 
         if updater.is_app_build():
             setting(f"Version {updater.VERSION}", "The app looks for a new version each time it starts and "
-                                                  "downloads it in the background. Click \"Restart to update\" "
-                                                  "at the top to install it. Updating keeps your settings "
-                                                  "and match history.",
+                                                  "installs it before the bot can start. The app restarts "
+                                                  "by itself for that. Updating keeps your settings and "
+                                                  "match history.",
                     version_widget)
         else:
             setting("Version", "Running from source, so it doesn't update itself. Download the app from "
@@ -1115,6 +1131,15 @@ class App:
         self.share_status = ctk.CTkLabel(frame, text="", text_color=MUTED, font=ctk.CTkFont(FONT, 11))
         self.share_status.pack(anchor='e', pady=(4, 0))
         return frame
+
+    def show_name(self):
+        """The leaderboard name on the dashboard; a new user gets one within about a minute."""
+        if self.name_label is None:
+            return
+        name = stats_client.status['display_name']
+        text, color = (name, TEXT) if name else ("Getting your name…", MUTED)
+        if self.name_label.cget('text') != text:
+            self.name_label.configure(text=text, text_color=color)
 
     def share_status_text(self):
         status = stats_client.status
@@ -1156,6 +1181,9 @@ class App:
             self.start()
 
     def start(self, dry_run=False):
+        if self.updates.blocks_start():
+            print("An update is being installed first. The app restarts by itself.")
+            return
         data = self.save_settings()
         bot.READ_INTERVAL = data['read_interval']
         self.tabs.set("Dashboard")
@@ -1314,7 +1342,7 @@ class App:
             if self.updates.should_download():
                 self.download_update()
             self.show_update()
-            if manual:
+            if manual and (bot.is_started() or not self.updates.blocks_start()):
                 self.offer_update_after_check()
         else:
             self.version_label.configure(text="Up to date")
@@ -1412,20 +1440,22 @@ class App:
                 messagebox.showerror("Anti-AFK", f"The update didn't work:\n{problem}\n\nTry again "
                                                  f"later. If it keeps happening, {updater.HELP}.")
             return
-        # Install now only if the user asked, and the bot isn't running or they agreed to stop it.
+        # Install now, unless the bot runs (and they didn't agree to stop it) or it failed before.
         running = bot.is_started() and not getattr(self, 'update_may_stop_bot', False)
-        if self.updates.download_done(work, bot_running=running):
+        if self.updates.download_done(work, bot_running=running, tried=updater.tried(work)):
             self.install_update()
         else:
-            print(f"Version {version} is downloaded. Click \"Restart to update\" at the top to install it.")
+            print(f"Version {version} is downloaded. " + ("It installs when the bot stops." if self.updates.blocks_start()
+                                                          else "Click \"Restart to update\" at the top to install it."))
         self.show_update()
 
     def install_update(self):
-        """Start the swap script and close; the new version opens by itself. Only reached after
-        the user asked to update (and agreed to stop the bot if it runs)."""
+        """Start the swap script and close; the new version opens by itself. The bot isn't
+        running then, or the user agreed to stop it."""
         if bot.is_started():
             bot.stop()
         try:
+            updater.mark_tried(self.updates.work)
             updater.apply(self.updates.work)
         except Exception as e:  # anything: the chip must never stay on "Updating…"
             # Back to "Restart to update", or to "Update to" when the download is gone.
@@ -1539,18 +1569,24 @@ class App:
         if not self.game_chip.winfo_manager():
             self.game_chip.pack(side='left', padx=4)
 
+        # An update that waited for the bot to stop.
+        if not running and self.updates.bot_stopped():
+            self.install_update()
+        updating = self.updates.blocks_start()
+
         # Buttons.
         if running:
             self.main_btn.configure(text="■  Stop", fg_color=DANGER, hover_color=DANGER_HOVER,
                                     state='normal' if not self.stopping else 'disabled')
         else:
-            self.main_btn.configure(text="▶  Start", fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                                    state='disabled' if self.busy_reading else 'normal')
-        self.test_btn.configure(state='normal' if not running and not self.busy_reading else 'disabled')
+            self.main_btn.configure(text="Updating…" if updating else "▶  Start", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                    state='disabled' if self.busy_reading or updating else 'normal')
+        self.test_btn.configure(state='normal' if not (running or updating or self.busy_reading) else 'disabled')
         paused = not bot.running.is_set()
         self.pause_btn.configure(state='normal' if running and bot.started.is_set() else 'disabled',
                                  text="▶  Resume" if paused else "❚❚  Pause")
         self.read_btn.configure(state='disabled' if running or self.busy_reading else 'normal')
+        self.show_name()
         if hasattr(self, 'share_status'):
             text = self.share_status_text()
             if self.share_status.cget('text') != text:
