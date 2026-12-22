@@ -253,7 +253,7 @@ def watch_focus(game):
         if selected and hwnd and hwnd == user32.GetForegroundWindow() and game_is_focused(selected, window):
             verdict = game_window.update(hwnd, client_size(hwnd), time.monotonic())
             size = game_window.size
-            if size and match['start'] is not None and (match['window'] is None or size[1] < match['window'][1]):
+            if size and match['start'] is not None and (match.get('window') is None or size[1] < match['window'][1]):
                 match['window'] = size  # the smallest during the match: its names were read that small
             if verdict != 'ok' and not DRY_RUN:  # a test run sends nothing, so any size will do
                 if verdict == 'refuse':
@@ -1009,7 +1009,7 @@ def end_match(result, screen=None):
     duration = time.time() - match['start']
     started_at = match['start']
     players = match.get('players') or []
-    window = match['window'] or game_window.size
+    window = match.get('window') or game_window.size
     match.update(start=None, players=None, scoreboard=None, window=None)
     if result in ('victory', 'defeat', 'tie', 'over'):  # counted once, even if the banner and report both show
         stats['matches'] += 1
