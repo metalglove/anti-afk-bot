@@ -49,7 +49,7 @@ CSV_FILE = os.path.join(APP_DIR, 'matches.csv')  # where older versions wrote it
 DEFAULT_GAME = 'cod.exe'      # matches.csv rows from before games were recorded were MW4
 CSV_TIME_FORMAT = '%Y-%m-%d %H:%M'  # local time, as matches.csv wrote it
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id          TEXT PRIMARY KEY,           -- uuid4; also the lobby id on the server
@@ -113,6 +113,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_share ON sessions (share_state, server, started_at);
 """
+# Version 4: the game window's size in a match, and how many screens of a session the app
+# didn't know. Older app versions don't look at these columns.
+WINDOW_SCHEMA = """
+ALTER TABLE matches ADD COLUMN window_w INTEGER;
+ALTER TABLE matches ADD COLUMN window_h INTEGER;
+ALTER TABLE sessions ADD COLUMN unknown_screens INTEGER;
+"""
 # Version 3: single values, such as when the data export was last imported.
 META_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -158,6 +165,8 @@ def _migrate(conn):
         _run(conn, SESSIONS_SCHEMA)
     if version < 3:
         _run(conn, META_SCHEMA)
+    if version < 4:
+        _run(conn, WINDOW_SCHEMA)
     if version < SCHEMA_VERSION:
         conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
@@ -225,16 +234,18 @@ def _row(row):
 # -- matches --------------------------------------------------------------------
 
 def add_match(game, started_at, duration_s, result, players=None, team_scores=None, final_read=False,
-              precise=True, match_id=None):
-    """Save a finished match; returns its id."""
+              precise=True, match_id=None, window=None):
+    """Save a finished match; returns its id. window: (width, height) of the game window."""
+    window_w, window_h = window or (None, None)
     match_id = match_id or str(uuid.uuid4())
     with transaction() as conn:
         conn.execute("""INSERT INTO matches (id, game, started_at, duration_s, result, precise, players,
-                                             team_scores, final_read)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                             team_scores, final_read, window_w, window_h)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                      (match_id, game, float(started_at), int(round(duration_s)), result, int(bool(precise)),
                       None if players is None else json.dumps(players),
-                      None if team_scores is None else json.dumps(list(team_scores)), int(bool(final_read))))
+                      None if team_scores is None else json.dumps(list(team_scores)), int(bool(final_read)),
+                      window_w, window_h))
     return match_id
 
 
@@ -344,7 +355,7 @@ def shared_matches(server, game=None):
 
 # -- sessions -------------------------------------------------------------------
 
-SESSION_FIELDS = ('game', 'ended_at', 'matches', 'match_time_s', 'kicks')
+SESSION_FIELDS = ('game', 'ended_at', 'matches', 'match_time_s', 'kicks', 'unknown_screens')
 
 
 def start_session(started_at, game=None):
@@ -365,7 +376,7 @@ def update_session(session_id, close=False, **fields):
     sets = [f'{key} = ?' for key in fields] + (['open = 0'] if close else [])
     if not sets:
         return
-    values = [int(round(v)) if k in ('matches', 'match_time_s', 'kicks') else v for k, v in fields.items()]
+    values = [int(round(v)) if k in ('matches', 'match_time_s', 'kicks', 'unknown_screens') else v for k, v in fields.items()]
     with transaction() as conn:
         conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE id = ? AND open = 1", (*values, session_id))
 

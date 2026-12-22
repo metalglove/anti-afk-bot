@@ -94,6 +94,25 @@ class Schema(TempDb):
         self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], local_db.SCHEMA_VERSION)
         conn.close()
 
+    def test_a_version_3_database_gets_the_window_columns_and_still_works_for_the_older_app(self):
+        conn = sqlite3.connect(self.db, isolation_level=None)
+        for script in (local_db.SCHEMA, local_db.SESSIONS_SCHEMA, local_db.META_SCHEMA):
+            local_db._run(conn, script)
+        conn.execute('PRAGMA user_version = 3')
+        conn.execute("INSERT INTO matches (id, game, started_at, duration_s, result) VALUES ('m1', 'cod.exe', 1000, 600, 'tie')")
+        conn.close()
+        local_db.add_match('cod.exe', 5000, 600, 'victory', window=(1280, 720))
+        rows = local_db.matches()
+        self.assertEqual([(r['window_w'], r['window_h']) for r in rows], [(None, None), (1280, 720)])
+        session = local_db.start_session(1000)
+        self.assertIsNone(local_db.sessions()[0]['unknown_screens'])
+        local_db.update_session(session, unknown_screens=3)
+        self.assertEqual(local_db.sessions()[0]['unknown_screens'], 3)
+        conn = sqlite3.connect(self.db, isolation_level=None)  # what the older app writes
+        conn.execute("INSERT INTO matches (id, game, started_at, duration_s, result) VALUES ('m2', 'cod.exe', 9000, 600, 'tie')")
+        conn.close()
+        self.assertEqual(len(local_db.matches()), 3)
+
     def test_a_version_2_database_gets_the_meta_table_and_keeps_its_rows(self):
         conn = sqlite3.connect(self.db, isolation_level=None)  # as the app before import times left it
         local_db._run(conn, local_db.SCHEMA)
@@ -108,7 +127,7 @@ class Schema(TempDb):
         local_db.set_skill_imported(5000.0)
         self.assertEqual(local_db.skill_imported_at(), 5000.0)
         conn = sqlite3.connect(self.db)
-        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+        self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], local_db.SCHEMA_VERSION)
         conn.close()
 
     def test_import_time_is_kept_and_replaced(self):

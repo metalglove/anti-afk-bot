@@ -59,6 +59,7 @@ TEXT = '#e8eaed'
 MUTED = '#8b919c'
 ACCENT = '#3b82f6'
 ACCENT_HOVER = '#2563eb'
+WARNING = '#f59e0b'
 DANGER = '#ef4444'
 DANGER_HOVER = '#dc2626'
 WARN = '#f59e0b'
@@ -671,11 +672,15 @@ class App:
         ctk.CTkLabel(status, text="Hotkeys in game:  F8 pause / resume   ·   F9 stop", text_color=MUTED,
                      font=ctk.CTkFont(FONT, 11)).grid(row=4, column=0, columnspan=3, pady=(0, 12))
 
+        # Only there when the game window is too small.
+        self.window_label = ctk.CTkLabel(status, text="", text_color=WARNING, anchor='w', justify='left',
+                                         font=ctk.CTkFont(FONT, 14, 'bold'), wraplength=520)
+
         # Who you are on the leaderboard.
         self.name_label = None
         if stats_client.available():
             who = ctk.CTkFrame(status, fg_color=BG, corner_radius=10)
-            who.grid(row=5, column=0, columnspan=3, sticky='we', padx=18, pady=(0, 16))
+            who.grid(row=6, column=0, columnspan=3, sticky='we', padx=18, pady=(0, 16))
             who.grid_columnconfigure(1, weight=1)
             ctk.CTkLabel(who, text="Your leaderboard name", text_color=MUTED,
                          font=ctk.CTkFont(FONT, 12)).grid(row=0, column=0, padx=(14, 10), pady=10)
@@ -1132,6 +1137,16 @@ class App:
         self.share_status.pack(anchor='e', pady=(4, 0))
         return frame
 
+    def show_window_notice(self):
+        text = bot.window_notice()
+        if self.window_label.cget('text') == text:
+            return
+        self.window_label.configure(text=text)
+        if text:
+            self.window_label.grid(row=5, column=0, columnspan=3, sticky='we', padx=22, pady=(0, 12))
+        else:
+            self.window_label.grid_remove()
+
     def show_name(self):
         """The leaderboard name on the dashboard; a new user gets one within about a minute."""
         if self.name_label is None:
@@ -1554,6 +1569,7 @@ class App:
             self.test_badge.grid(row=2, column=1, columnspan=2, sticky='w', pady=(2, 0))
         else:
             self.test_badge.grid_remove()
+        self.show_window_notice()
         self.root.title(f"Anti-AFK · {name.title()}")
         game = bot.active_game or self.configured_game()
         self.flow.show(name, detail, color, game)

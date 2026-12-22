@@ -151,6 +151,83 @@ def game_from_title(title):
     return GAME_WINDOW_TITLES.get(title)
 
 
+# The game window must be high enough to read the text in it. Below MIN_WINDOW_HEIGHT a
+# session doesn't start; below NAMES_WINDOW_HEIGHT player names are misread too often, so
+# they aren't sent. A window made smaller later doesn't stop the bot: that would get the
+# player kicked for inactivity.
+MIN_WINDOW_HEIGHT = 720
+NAMES_WINDOW_HEIGHT = stats_client.NAMES_WINDOW_HEIGHT
+WINDOW_SETTLE = 2    # seconds a size must last to count (games resize while they load)
+WINDOW_REFUSE = 10   # seconds a too small window gets before the start is refused
+
+
+class GameWindow:
+    """The size of the session's game window."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.hwnd = None
+        self.size = None        # (width, height) that lasted WINDOW_SETTLE
+        self.accepted = False   # it was high enough to start
+        self._seen = None       # (hwnd, size) seen last
+        self._since = 0.0
+
+    def update(self, hwnd, size, now):
+        """Note the size of the game window in front. Returns 'ok', 'wait' (too small to
+        start, may still change) or 'refuse'."""
+        if size is None:
+            return 'ok' if self.accepted else 'wait'
+        if self._seen != (hwnd, size):
+            self._seen, self._since = (hwnd, size), now
+        lasted = now - self._since
+        if lasted >= WINDOW_SETTLE:
+            self.hwnd, self.size = hwnd, size
+        if size[1] >= MIN_WINDOW_HEIGHT:
+            self.accepted = True
+        if self.accepted:
+            return 'ok'
+        return 'refuse' if lasted >= WINDOW_REFUSE else 'wait'
+
+    def check_again(self):
+        """After a stop: the window may have been made bigger, or closed."""
+        if self.hwnd is None:
+            return
+        if not _user32().IsWindow(self.hwnd):
+            self.hwnd = self.size = None
+        else:
+            self.size = client_size(self.hwnd) or self.size
+            self.accepted = False  # the next start looks at it again
+
+    def notice(self):
+        """What to tell the user about the size, or ''."""
+        if self.size is None or self.size[1] >= NAMES_WINDOW_HEIGHT:
+            return ''
+        if self.size[1] < MIN_WINDOW_HEIGHT and not self.accepted:
+            return "Your game window is too small. Make it bigger to start (at least 1280 x 720)."
+        return "Make your game window bigger for best results (at least 1600 x 900)."
+
+
+game_window = GameWindow()
+
+
+def window_notice():
+    """The message about the game window's size for the main screen, or ''."""
+    if not is_started():
+        game_window.check_again()
+    return game_window.notice()
+
+
+def client_size(hwnd):
+    """(width, height) of a window's client area; None when it has none (minimized)."""
+    from ctypes import byref, wintypes
+    rect = wintypes.RECT()
+    if hwnd and _user32().GetClientRect(hwnd, byref(rect)) and rect.right > 0 and rect.bottom > 0:
+        return rect.right, rect.bottom
+    return None
+
+
 def watch_focus(game):
     """Pick the session's game from the foreground window and then watch its focus."""
     global game_hwnd, focus_changed_at, rules, active_rules_file, active_game
@@ -174,6 +251,16 @@ def watch_focus(game):
                     print(f"No screens configured for {candidate}. Input stays paused.")
                     profiles = {exe: file for exe, file in profiles.items() if file != path}
         if selected and hwnd and hwnd == user32.GetForegroundWindow() and game_is_focused(selected, window):
+            verdict = game_window.update(hwnd, client_size(hwnd), time.monotonic())
+            size = game_window.size
+            if size and match['start'] is not None and (match['window'] is None or size[1] < match['window'][1]):
+                match['window'] = size  # the smallest during the match: its names were read that small
+            if verdict != 'ok' and not DRY_RUN:  # a test run sends nothing, so any size will do
+                if verdict == 'refuse':
+                    print(f"Not started: the game window is {size[0]} x {size[1]}. {game_window.notice()}")
+                    stop_event.set()
+                stop_event.wait(0.25)
+                continue
             if game_hwnd != hwnd:
                 no_menu.clear()
                 focus_changed_at = time.monotonic()
@@ -203,6 +290,7 @@ def _user32():
         from ctypes import POINTER, WinDLL, wintypes
         u = WinDLL('user32')
         u.GetForegroundWindow.restype = wintypes.HWND
+        u.IsWindow.argtypes = [wintypes.HWND]
         u.GetClientRect.argtypes = [wintypes.HWND, POINTER(wintypes.RECT)]
         u.ClientToScreen.argtypes = [wintypes.HWND, POINTER(wintypes.POINT)]
         u.GetCursorPos.argtypes = [POINTER(wintypes.POINT)]
@@ -818,7 +906,7 @@ STARTING, PAUSED, NOT_FOCUSED, PLAYING, RESUMING, SCREEN, MENU, STOPPED = (
 DRY_RUN = False  # test mode: detect states and report clicks, but send nothing
 UNKNOWN_MENU_REMINDER = 300  # seconds in an unknown menu before suggesting a rule
 
-stats = {'started': None, 'clicks': 0, 'matches': 0, 'kicks': 0, 'playing': 0.0,
+stats = {'started': None, 'clicks': 0, 'matches': 0, 'kicks': 0, 'unknown': 0, 'playing': 0.0,
          'match_time': 0.0, 'last_match': None}
 # The AFK session (Start to Stop) as saved in afk.db; not in test runs.
 session = {'id': None}
@@ -831,7 +919,7 @@ def save_session(close=False):
     if session_id is None:
         return
     fields = {'ended_at': time.time(), 'matches': stats['matches'], 'match_time_s': stats['match_time'],
-              'kicks': stats['kicks']}
+              'kicks': stats['kicks'], 'unknown_screens': stats['unknown']}
     if active_game:
         fields['game'] = active_game
     try:
@@ -857,7 +945,8 @@ match = {'start': None,    # wall-clock start of the current match
          'players': None,  # who else is in the current match (read from the scoreboard)
          'scoreboard': None,  # None: not read yet, 'reading', 'done'
          'scoreboard_at': 0.0,  # wall-clock time to read it at
-         'tries': 0}
+         'tries': 0,
+         'window': None}  # (width, height) of the game window, the smallest during the match
 # After VICTORY / DEFEAT the game shows a few screens without a cursor (best play,
 # scoreboard). Those aren't a new match: input stays paused until a pre-match screen
 # shows up (or POST_MATCH_TIMEOUT passes, in case those screens were missed).
@@ -920,7 +1009,8 @@ def end_match(result, screen=None):
     duration = time.time() - match['start']
     started_at = match['start']
     players = match.get('players') or []
-    match.update(start=None, players=None, scoreboard=None)
+    window = match['window'] or game_window.size
+    match.update(start=None, players=None, scoreboard=None, window=None)
     if result in ('victory', 'defeat', 'tie', 'over'):  # counted once, even if the banner and report both show
         stats['matches'] += 1
         match['over_at'] = time.monotonic()
@@ -930,7 +1020,8 @@ def end_match(result, screen=None):
     if not DRY_RUN and active_game:
         match_id = None
         try:
-            match_id = local_db.add_match(active_game, started_at, duration, result, players=players)
+            match_id = local_db.add_match(active_game, started_at, duration, result, players=players,
+                                          window=window)
         except local_db.sqlite3.Error as e:
             print(f"   Couldn't save the match: {e}")
         record = {'id': match_id, 'game': active_game, 'started_at': started_at, 'duration': duration,
@@ -1321,8 +1412,11 @@ def merge_players(early, final):
 
 def scoreboard_due(name, current, lasted):
     """True when it's time to read the scoreboard of the current match. Only while sharing
-    with the leaderboard is on: the names are only used there."""
+    with the leaderboard is on: the names are only used there. In a small game window the
+    names can't be read well enough."""
     config = scoreboard_config()
+    if game_window.size and game_window.size[1] < NAMES_WINDOW_HEIGHT:
+        return False
     return bool(config and stats_client.enabled.is_set() and name == PLAYING and current == PLAYING and lasted >= 2
                 and match['start'] is not None and match['scoreboard'] is None
                 and time.time() >= match['scoreboard_at'])
@@ -1532,6 +1626,10 @@ state = {'name': STOPPED, 'detail': '', 'since': time.monotonic()}
 started = threading.Event()  # set once the countdown is over
 
 
+UNKNOWN_MENU = "unknown, nothing sent"
+in_unknown = threading.Event()  # set = this unknown menu has been counted
+
+
 def detect(read=None):
     """Raw state: (state, detail, screen rule or None). `read` is the latest screen
     read (or None if there isn't a fresh one). No delays; the state machine adds those."""
@@ -1564,7 +1662,7 @@ def detect(read=None):
         if rules.get('gameplay_hud') and not has_gameplay_hud(read) and current_state()[0] != PLAYING:
             return MENU, 'waiting for the gameplay HUD', None
         return PLAYING, '', None
-    return MENU, "unknown, nothing sent", None
+    return MENU, UNKNOWN_MENU, None
 
 
 def set_console_title(text):
@@ -1618,6 +1716,12 @@ def enter_state(name, detail='', screen=None):
                 stats['playing'] += lasted
         if screen and screen.get('match_result') == 'kicked':
             stats['kicks'] += 1
+        if name == MENU and detail == UNKNOWN_MENU:
+            if not in_unknown.is_set():  # once, though each new read of it changes the detail
+                in_unknown.set()
+                stats['unknown'] += 1
+        elif name in (PLAYING, SCREEN):
+            in_unknown.clear()
     if name == PLAYING:
         no_menu.set()
     elif no_menu.is_set():
@@ -2178,11 +2282,13 @@ def start(game='', delay=5, dry_run=False):
         print(f"Warning: {problem}")
 
     rules = {'screens': [], 'never_click_if_seen': []}
-    stats.update(started=time.monotonic(), clicks=0, matches=0, kicks=0, playing=0.0,
+    game_window.reset()
+    stats.update(started=time.monotonic(), clicks=0, matches=0, kicks=0, unknown=0, playing=0.0,
                  match_time=0.0, last_match=None)
     match['start'] = None
     match['over_at'] = None
-    match.update(players=None, scoreboard=None, scoreboard_at=0.0, tries=0)
+    match.update(players=None, scoreboard=None, scoreboard_at=0.0, tries=0, window=None)
+    in_unknown.clear()
     session['id'] = None
     if not dry_run:
         try:

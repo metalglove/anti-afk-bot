@@ -24,7 +24,7 @@ Supports **Modern Warfare 4** and **Black Ops 6**.
 2. Unzip it to your Desktop or Documents (not Program Files, or it can't update itself).
 3. Start **AntiAFK.exe**. If Windows says "Windows protected your PC", click
    **More info** → **Run anyway**.
-4. Set the game to **Borderless** or **Windowed**.
+4. Set the game to **Borderless** or **Windowed**, at least **1280 x 720** (1600 x 900 or bigger works best).
 5. Click **Test run** and switch to the game to check it recognizes the menus. Then
    **Stop**, **Start**, and switch to the game within 5 seconds.
 
@@ -36,7 +36,8 @@ The app shares the matches it plays with the public leaderboard at
 [reverseboost.me](https://reverseboost.me). It sends each match's game, start, length and
 result, the names and teams on its scoreboard (the bot opens the scoreboard with **Tab**
 for a moment), and each AFK session (Start to Stop). Matches you played before are sent
-too. While the app is open, it also tells the server every 30 seconds what the bot is
+too, and the size of your game window and how often the bot met a screen it didn't know.
+While the app is open, it also tells the server every 30 seconds what the bot is
 doing (its state, the game, when the current match and session started, and the matches
 this session), the app version and an ID of your PC. That ID is a scrambled form
 (SHA-256) of the number Windows gave your PC; it can't be turned back into that number.

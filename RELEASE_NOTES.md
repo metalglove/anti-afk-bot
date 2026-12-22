@@ -1,0 +1,2 @@
+- Your leaderboard name is now on the main screen.
+- Your game window must be at least 1280 x 720. 1600 x 900 or bigger works best. The app tells you if it's too small.

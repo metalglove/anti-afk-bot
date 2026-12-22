@@ -222,6 +222,9 @@ def enqueue(game, started_at, duration, result, players, team_scores=None, final
     return True
 
 
+NAMES_WINDOW_HEIGHT = 900  # names from a lower game window are misread too often to send
+
+
 def _payload(match):
     """What the server gets for one match (an item of POST /v1/lobbies/batch)."""
     record = {'id': match['id'], 'game': match['game'], 'started_at': round(match['started_at'], 1),
@@ -230,6 +233,10 @@ def _payload(match):
     team_scores = _team_scores(match['team_scores'])
     if team_scores is not None:
         record['team_scores'] = team_scores
+    if match.get('window_h'):
+        record['window'] = [match['window_w'], match['window_h']]
+        if match['window_h'] < NAMES_WINDOW_HEIGHT:
+            record['players'] = []
     if not match['precise']:  # imported from an old matches.csv: minute precision, no scoreboard
         record['from_csv'] = True
         record['players'] = []
@@ -571,7 +578,9 @@ def unreachable(status):
 
 
 def _session_payload(session):
-    return {'id': session['id'], 'game': session['game'], 'started_at': round(session['started_at'], 1),
+    unknown = session.get('unknown_screens')
+    extra = {} if unknown is None else {'unknown_screens': int(unknown)}
+    return {**extra, 'id': session['id'], 'game': session['game'], 'started_at': round(session['started_at'], 1),
             'ended_at': round(session['ended_at'], 1), 'matches': int(session['matches']),
             'match_time_s': int(session['match_time_s']), 'kicks': int(session['kicks']),
             'app_version': app_version()}
