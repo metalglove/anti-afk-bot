@@ -33,7 +33,7 @@ class Sharing(unittest.TestCase):
 
     def test_notice_says_what_is_shared(self):
         for words in ('random name', 'scoreboard'):
-            self.assertIn(words, app.SHARE_NOTICE)
+            self.assertIn(words, app.WHAT_IS_SHARED)
 
     def test_delete_my_data_is_gone(self):
         self.assertFalse(hasattr(stats_client, 'forget'))

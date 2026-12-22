@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
@@ -97,54 +97,16 @@ class AtomicSave(TempFolder):
 
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
-class OptOut(TempFolder):
-    """Older versions could turn sharing off."""
-
-    def states(self):
-        with local_db.transaction(write=False) as conn:
-            return [r[0] for r in conn.execute('SELECT share_state FROM matches ORDER BY started_at')]
-
-    def play(self, started_at):
-        return local_db.add_match('cod.exe', float(started_at), 600, 'victory')
-
-    def test_earlier_matches_stay_private_and_new_ones_do_not(self):
-        for where in ('database', 'settings.json'):
-            with self.subTest(where):
-                if where == 'database':
-                    local_db.set_meta('share_stats', 0)
-                self.play(1)
-                local_db.queue_match(self.play(2), 'https://x')
-                self.assertTrue(app.end_opt_out({} if where == 'database' else {'share_stats': False}))
-                self.assertEqual(set(self.states()), {'skipped'})
-                self.play(3)
-                self.assertTrue(app.end_opt_out({'share_stats': False}))  # only once
-                self.assertEqual(self.states()[-1], 'local')
-                with local_db.transaction() as conn:
-                    conn.execute('DELETE FROM matches')
-                    conn.execute('DELETE FROM meta')
-
-    def test_who_shared_already_keeps_the_queue(self):
-        local_db.queue_match(self.play(1), 'https://x')
-        self.assertTrue(app.end_opt_out({}))
-        self.assertEqual(self.states(), ['queued'])
-
-    def test_a_broken_database_does_not_start_sharing(self):
-        with patch.object(local_db, 'get_meta', side_effect=local_db.sqlite3.OperationalError("disk I/O error")), \
-                patch('sys.stdout'):
-            self.assertFalse(app.end_opt_out({}))
-
-
-@unittest.skipIf(app is None, "needs the app's dependencies")
 class Notice(unittest.TestCase):
     def test_notice_mentions_the_heartbeat(self):
-        text = app.SHARE_NOTICE
+        text = app.WHAT_IS_SHARED
         for words in ('heartbeat', 'every 30 seconds', 'what the bot is doing', 'the game',
                       'when the current match and session started', 'matches this session', 'app version',
                       'ID of this PC'):
             self.assertIn(words, text)
 
     def test_notice_says_scoreboard_names_including_yours_reach_the_server(self):
-        text = app.SHARE_NOTICE
+        text = app.WHAT_IS_SHARED
         self.assertIn("The names on the scoreboard, yours included, are sent to the leaderboard server", text)
         self.assertIn("only its maintainer can see them", text)
         self.assertIn("On the public leaderboard you show up under a random name", text)
@@ -152,93 +114,24 @@ class Notice(unittest.TestCase):
             self.assertNotIn(claim, text)
 
     def test_notice_says_it_is_always_on(self):
-        self.assertIn("always on", app.SHARE_NOTICE)
-        self.assertNotIn("turn", app.SHARE_NOTICE.replace("turned back", ""))
-
-
-class FakeLoop:
-    """Stands in for root.after: keeps callbacks until run() is called."""
-
-    def __init__(self):
-        self.pending = []
-
-    def after(self, ms, callback):
-        self.pending.append(callback)
-
-    def run(self):
-        pending, self.pending = self.pending, []
-        for callback in pending:
-            callback()
+        self.assertIn("always on", app.WHAT_IS_SHARED)
+        self.assertNotIn("turn", app.WHAT_IS_SHARED.replace("turned back", ""))
 
 
 @unittest.skipIf(app is None, "needs the app's dependencies")
-class StartupOrder(unittest.TestCase):
-    def setUp(self):
-        self.loop = FakeLoop()
-        self.events = []
-        self.due = True
-
-    def start_sharing(self, show=None):
-        app.start_sharing(lambda: self.due, show or (lambda: self.events.append('notice closed')),
-                          lambda: self.events.append('stats_client started'), self.loop.after)
-
-    def test_no_notice_due_starts_right_away(self):
-        self.due = False
-        self.start_sharing()
-        self.assertEqual(self.events, ['stats_client started'])
-        self.assertEqual(self.loop.pending, [])
-
-    def test_due_notice_comes_first(self):
-        self.start_sharing()
-        self.assertEqual(self.events, [])  # nothing starts while the window is still opening
-        self.loop.run()
-        self.assertEqual(self.events, ['notice closed', 'stats_client started'])
-
-    def test_a_notice_that_fails_to_show_starts_nothing(self):
-        def broken():
-            raise app.tk.TclError("application has been destroyed")
-        self.start_sharing(broken)
-        with self.assertRaises(app.tk.TclError):
-            self.loop.run()
-        self.assertEqual(self.events, [])
-
-
-@unittest.skipIf(app is None, "needs the app's dependencies")
-class AppNotice(TempFolder):
-    """The App's notice and start methods, with no window."""
-
-    def setUp(self):
-        super().setUp()
-        self.app = app.App.__new__(app.App)
-        self.app.sharing_started = False
-        self.events = []
-        self.dialogs = MagicMock()
-        self.dialogs.showinfo.side_effect = lambda *a: self.events.append(
-            ('dialog', local_db.get_meta(app.NOTICE_SHOWN)))
-        for p in (patch.object(app, 'messagebox', self.dialogs),
-                  patch.object(app.stats_client, 'start', lambda: self.events.append('start'))):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def test_notice_counts_as_shown_only_once_closed(self):
-        self.assertTrue(app.share_notice_due())
-        self.app.show_share_notice()
-        self.assertEqual(self.events, [('dialog', None)])  # not marked while it's open
-        self.assertFalse(app.share_notice_due())
-
-    def test_everyone_sees_it_once_also_who_saw_the_old_one(self):
-        local_db.set_meta('share_notice_shown', 1)  # by a version where sharing could be turned off
-        loop = FakeLoop()
-        app.start_sharing(app.share_notice_due, self.app.show_share_notice, self.app.start_sharing_client, loop.after)
-        self.assertEqual(self.events, [])  # nothing is sent before it's closed
-        loop.run()
-        self.assertEqual(self.events, [('dialog', None), 'start'])
-        self.app.start_sharing_client()  # only ever once
-        self.assertEqual(self.events.count('start'), 1)
-
-    def test_there_is_no_way_to_turn_it_off(self):
-        self.assertFalse(hasattr(app.App, 'share_toggled'))
+class AlwaysOn(TempFolder):
+    def test_there_is_no_way_to_turn_it_off_and_no_popup(self):
+        for name in ('share_toggled', 'show_share_notice'):
+            self.assertFalse(hasattr(app.App, name))
         self.assertNotIn('share_stats', app.DEFAULTS)
+
+    def test_closing_tells_the_server_the_bot_stopped(self):
+        window = app.App.__new__(app.App)
+        with (patch.object(window, 'save_settings', create=True), patch.object(app.bot, 'stop'),
+              patch.object(window, 'hotkeys', create=True), patch.object(window, 'root', create=True),
+              patch.object(app.stats_client, 'shutdown') as shutdown):
+            window.on_close()
+        shutdown.assert_called_once_with()
 
 
 if __name__ == '__main__':

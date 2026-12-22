@@ -1,6 +1,6 @@
 """Shares finished matches and who played in them with the leaderboard server.
 
-Always on in the app; it starts once the notice of what is shared was shown:
+Always on:
 - The app gets an anonymous identity once: the server hands out a puzzle that takes
   up to a minute of CPU to solve, and returns an id, a secret and a random name.
   They're kept in afk.db (local_db.py), per server.

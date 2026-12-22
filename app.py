@@ -4,7 +4,7 @@ Start it with `python app.py`, or AntiAFK.exe in the downloaded app. The engine 
 anti_afk.py; this is the window with the live state, a state diagram, session stats,
 the match history, the known screens and settings. Settings are remembered in
 settings.json next to the app. Matches and AFK sessions are always shared with the leaderboard
-(stats_client.py), from when the one-time notice of what is shared was closed.
+(stats_client.py); Settings says what is shared.
 """
 import json
 import math
@@ -26,7 +26,6 @@ import customtkinter as ctk
 
 import anti_afk as bot
 import skill_import
-import local_db
 import stats_client
 import updater
 
@@ -34,23 +33,23 @@ HERE = bot.APP_DIR
 SETTINGS_FILE = os.path.join(HERE, 'settings.json')
 DEFAULTS = {'game': '', 'delay': 5,
             'read_interval': bot.READ_INTERVAL}
-SHARE_NOTICE = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
-                "\u2022 the game, when each match started, how long it took and the result\n"
-                "\u2022 the player names and teams on the match scoreboard, yours included (the bot "
-                "opens it with TAB for a moment)\n"
-                "\u2022 each AFK session: when you pressed Start and Stop, matches and kicks\n"
-                "\u2022 matches you played before, sent in batches too\n"
-                "\u2022 while the app is open, a heartbeat every 30 seconds with what the bot is doing "
-                "(its state, the game, when the current match and session started, matches this "
-                "session) and the app version\n"
-                "\u2022 an ID of this PC: a scrambled form of the number Windows gave it, which can't be "
-                "turned back into that number\n"
-                "\u2022 if you import your Activision data export: only the skill rating of the "
-                "matches the leaderboard already has (the export stays on this computer)\n\n"
-                "On the public leaderboard you show up under a random name. The names on the "
-                "scoreboard, yours included, are sent to the leaderboard server, where only its "
-                "maintainer can see them.\n\n"
-                "Sharing is part of using Anti-AFK: it's always on.")
+WHAT_IS_SHARED = ("Anti-AFK shares your matches with the public AntiAFK leaderboard:\n\n"
+                  "\u2022 the game, when each match started, how long it took and the result\n"
+                  "\u2022 the player names and teams on the match scoreboard, yours included (the bot "
+                  "opens it with TAB for a moment)\n"
+                  "\u2022 each AFK session: when you pressed Start and Stop, matches and kicks\n"
+                  "\u2022 matches you played before, sent in batches too\n"
+                  "\u2022 while the app is open, a heartbeat every 30 seconds with what the bot is doing "
+                  "(its state, the game, when the current match and session started, matches this "
+                  "session) and the app version\n"
+                  "\u2022 an ID of this PC: a scrambled form of the number Windows gave it, which can't be "
+                  "turned back into that number\n"
+                  "\u2022 if you import your Activision data export: only the skill rating of the "
+                  "matches the leaderboard already has (the export stays on this computer)\n\n"
+                  "On the public leaderboard you show up under a random name. The names on the "
+                  "scoreboard, yours included, are sent to the leaderboard server, where only its "
+                  "maintainer can see them.\n\n"
+                  "Sharing is part of using Anti-AFK: it's always on.")
 
 # Colors (dark theme).
 BG = '#0f1115'
@@ -94,17 +93,6 @@ class QueueWriter:
 
     def flush(self):
         pass
-
-
-NOTICE_SHOWN = 'sharing_notice_shown'  # in afk.db's meta table: the notice was shown since sharing is always on
-
-
-def share_notice_due():
-    """True until the notice of what is shared was shown once (also to who saw an older one)."""
-    try:
-        return stats_client.available() and not local_db.get_meta(NOTICE_SHOWN)
-    except (local_db.sqlite3.Error, OSError):
-        return True
 
 
 HISTORY_PAGE_SIZE = 50
@@ -165,39 +153,6 @@ def write_settings(data, path=None):
         except OSError:
             pass
         raise
-
-
-def end_opt_out(saved):
-    """Sharing could be turned off in older versions. What was played until now by who did that
-    stays on this computer; from now on it's shared like everyone's. The old choice is in
-    afk.db's meta table or in `saved`, what read_settings_file() returned. Returns whether
-    sharing can start: not when the earlier matches couldn't be marked (next time, then)."""
-    try:
-        choice = local_db.get_meta('share_stats')
-        if not (saved.get('share_stats', True) if choice is None else choice):
-            local_db.keep_private()
-        local_db.set_meta('share_stats', 1)
-        return True
-    except (local_db.sqlite3.Error, OSError) as e:
-        print(f"Couldn't open the local database for sharing: {e}")
-        return False
-
-
-def start_sharing(notice_due, show_notice, start, after, delay=800):
-    """Start the leaderboard client (registration, uploads, heartbeat): right away, or, when the
-    sharing notice is due, only after the user closed it. notice_due() says whether it is due
-    (asked again when it's time to show it), show_notice() shows it and returns once it's
-    closed, after(ms, callback) schedules on the window's loop. If showing the notice fails,
-    nothing starts this time and the notice stays due."""
-    if not notice_due():
-        start()
-        return
-
-    def notice_then_start():
-        if notice_due():
-            show_notice()
-        start()
-    after(delay, notice_then_start)
 
 
 def card(parent, **kw):
@@ -617,9 +572,8 @@ class App:
         self.read_interval = tk.StringVar(value=f"{settings['read_interval']:g}")
         for var in (self.game, self.delay, self.read_interval):
             var.trace_add('write', lambda *_: self.save_settings())  # settings save themselves
-        stats_client.set_enabled(stats_client.available() and end_opt_out(saved))
+        stats_client.set_enabled(stats_client.available())
         stats_client.set_presence(bot.presence)  # heartbeats: who is AFKing right now
-        self.sharing_started = False  # stats_client.start() runs in start_sharing(), below
 
         root.title("Anti-AFK")
         root.geometry('1180x780')
@@ -635,8 +589,8 @@ class App:
         self.updates = updater.UpdateFlow(auto_download=updater.is_app_build())
         if updater.is_app_build():
             self.root.after(2000, self.check_for_update)
-        # Nothing goes to the leaderboard before the user has closed the notice, if it's due.
-        start_sharing(share_notice_due, self.show_share_notice, self.start_sharing_client, self.root.after)
+        if stats_client.available():
+            stats_client.start()
         self.poll()
 
     # -- layout ----------------------------------------------------------------
@@ -1145,12 +1099,16 @@ class App:
                     version_widget)
         else:
             setting("Version", "Running from source, so it doesn't update itself. Download the app from "
-                               "the Releases page to get automatic updates.", version_widget)
+                               "your invite link to get automatic updates.", version_widget)
 
     def share_widget(self, parent):
         frame = ctk.CTkFrame(parent, fg_color='transparent')
         top = ctk.CTkFrame(frame, fg_color='transparent')
         top.pack(anchor='e')
+        ctk.CTkButton(top, text="What is shared?", width=130, height=30, fg_color=NEUTRAL,
+                      hover_color=NEUTRAL_HOVER,
+                      command=lambda: messagebox.showinfo("What Anti-AFK shares", WHAT_IS_SHARED)).pack(
+            side='left', padx=(0, 10))
         ctk.CTkButton(top, text="Open leaderboard", width=130, height=30, fg_color=NEUTRAL,
                       hover_color=NEUTRAL_HOVER,
                       command=lambda: webbrowser.open(stats_client.leaderboard_url())).pack(side='left')
@@ -1171,20 +1129,6 @@ class App:
         if status['state'] in ('registering', 'error') and status['message']:
             parts.append(status['message'])
         return ' · '.join(parts) or "Starting…"
-
-    def show_share_notice(self):
-        """Tell the user once what is shared. Returns once they closed it; only then does it
-        count as shown."""
-        messagebox.showinfo("What Anti-AFK shares", SHARE_NOTICE)
-        try:
-            local_db.set_meta(NOTICE_SHOWN, 1)
-        except (local_db.sqlite3.Error, OSError) as e:
-            print(f"Couldn't remember that the notice was shown: {e}")
-
-    def start_sharing_client(self):
-        if not self.sharing_started:
-            self.sharing_started = True
-            stats_client.start()
 
     # -- actions -----------------------------------------------------------------
     @staticmethod
@@ -1499,7 +1443,7 @@ class App:
     def on_close(self):
         self.save_settings()
         bot.stop()
-        if getattr(self, 'sharing_started', False):
+        if stats_client.available():
             stats_client.shutdown()  # a last 'stopped' heartbeat, at most ~2 s
         self.hotkeys.stop()
         self.root.destroy()
